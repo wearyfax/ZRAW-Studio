@@ -44,7 +44,9 @@ public class ConvertPage : UserControl
     readonly MetroButton start = Z.Button(L.T("Start"), true), pause = Z.Button(L.T("Pause"), false), stop = Z.Button(L.T("Stop"), false), browse = Z.Button(L.T("Browse..."), false), openOut = Z.Button(L.T("Open"), false);
     readonly MetroComboBox format = Z.Combo(L.T("Lossy CinemaDNG (Resolve)"), L.T("Lossless CinemaDNG"), L.T("Uncompressed"), L.T("Uncompressed, packed"));
     readonly MetroComboBox scale = Z.Combo(L.T("Full resolution"), L.T("Half resolution"), L.T("Quarter resolution"));
-    readonly MetroComboBox denoise = Z.Combo(L.T("Off"), L.T("Light"), L.T("Strong"));   // engine --denoise [light|strong]: temporal raw denoise on the GPU
+    readonly MetroComboBox denoise = Z.Combo(L.T("Off"), L.T("Light"), L.T("Strong"), L.T("Row noise"), L.T("Light + row noise"), L.T("Strong + row noise"));   // engine --denoise [light|strong]: temporal raw denoise on the GPU; --row-noise
+    int DenoiseLevel { get { return denoise.SelectedIndex % 3; } }   // 0 off, 1 light, 2 strong
+    bool RowNoise { get { return denoise.SelectedIndex >= 3; } }
     readonly MetroComboBox colorMatrix = Z.Combo(Look.Names);   // DNG color matrices (engine default / --zcam-dng-color / --camera-color / --videosuite-color)
     readonly MetroTrackBar ratio = Z.Slider(15, 120, 30);   // tenths: 1.5:1 to 12:1
     readonly MetroComboBox rateMode = Z.Combo(L.T("Fixed ratio"), L.T("Fixed quality per shot"));
@@ -95,7 +97,7 @@ public class ConvertPage : UserControl
         grid.Columns.Add("status", L.T("Status"));
         grid.Columns.Add("progress", L.T("Progress"));
         grid.Columns[0].AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill;
-        grid.Columns[1].Width = 140; grid.Columns[2].Width = 70; grid.Columns[3].Width = 70; grid.Columns[4].Width = 220; grid.Columns[5].Width = 80;
+        grid.Columns[1].Width = 150; grid.Columns[2].Width = 70; grid.Columns[3].Width = 70; grid.Columns[4].Width = 220; grid.Columns[5].Width = 80;
         foreach (DataGridViewColumn col in grid.Columns) col.SortMode = DataGridViewColumnSortMode.NotSortable;   // no sort glyph gap, headers sit over their values
         foreach (int i in new[] { 2, 3, 5 }) grid.Columns[i].DefaultCellStyle.Alignment = grid.Columns[i].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleRight;
 
@@ -161,7 +163,10 @@ public class ConvertPage : UserControl
             "Where something moves, the frame keeps its own pixels, so there is no ghosting. Light leaves about 45% of the\n" +
             "noise and does not soften edges. In fixed-quality mode the files also get 20 to 35% smaller.\n" +
             "Conversion runs at about half the speed, and the DNGs no longer contain the camera's original data.\n" +
-            "Only whole frames are aligned, so it works best on tripod and gimbal shots."));
+            "Only whole frames are aligned, so it works best on tripod and gimbal shots.") + "\n\n" +
+            L.T("Row noise removes the faint horizontal lines the sensor adds to every frame. They only show when deep\n" +
+            "shadows are pushed several stops. Each row's offset is measured from the dark parts of the frame itself,\n" +
+            "so it works with any camera. Files keep the clip's bit depth. With a GPU it costs little speed; without one, conversion runs at about half the speed."));
         toolTip.SetToolTip(colorMatrix, L.T("Color matrix written into the DNGs.\nZRAW Studio: matrices calibrated by ZRAW Studio for accurate color.\nZCam-DNG (zraw-parser): Z CAM's factory matrices, the same ones the camera firmware's DNG writer and zraw-parser use.\nCamera built-in matrix: the matrices the camera stores in every RAW frame, for each shot's color temperature.\nVideoSuite: Z CAM's ZRAW VideoSuite matrix (the one Z CAM uses for ZLog2 footage)."));
         var outRow = Z.Bar(DockStyle.None, browse, openOut);
         outRow.Size = new Size(OW - LW, browse.Height + browse.Margin.Vertical);   // explicit height; without it the row comes out 100 px tall
@@ -231,7 +236,7 @@ public class ConvertPage : UserControl
             "as the fixed ratio that matches the level, but no shot falls below it, shadows included. The ISO is read from each clip."));
         toolTip.SetToolTip(level, L.T("Each level is the quality a typical shot gets at the fixed ratio that matched that ProRes or\nE2 H.265 setting by eye. Fixed quality gives every shot that quality."));
         scale.SelectedIndex = Clamp(Int("scale", 0), 0, 2);
-        denoise.SelectedIndex = Clamp(Int("denoise", 0), 0, 2);
+        denoise.SelectedIndex = Clamp(Int("denoise", 0), 0, 5);
         colorMatrix.SelectedIndex = Clamp(Int("color", 0), 0, 3);
         threads.Value = Clamp(Int("threads", Environment.ProcessorCount), 1, Environment.ProcessorCount);
         gpu.Switched = Settings.Get("gpu", "1") == "1";
@@ -420,7 +425,7 @@ public class ConvertPage : UserControl
         else
         {
             ratioText.Text = L.T(f == 1 ? "Lossless" : "Uncompressed");
-            sizeText.Text = L.T(f == 1 ? "About 6.9 MB per UHD frame" : f == 2 ? "16.6 MB per UHD frame" : "12.4 MB per UHD frame");
+            sizeText.Text = L.T(f == 1 ? "About 6 MB per UHD frame" : f == 2 ? "16.6 MB per UHD frame" : "12.4 MB per UHD frame");
             errorText.Text = L.T("None, every pixel exact");
             proresText.Text = L.T("Beyond ProRes 4444 XQ");
             gradeText.Text = L.T(f == 1 ? "Lossless" : f == 2 ? "zraw-parser's padded layout" : "Packed 12-bit, no padding");
@@ -514,7 +519,7 @@ public class ConvertPage : UserControl
             {
                 MovInfo i;
                 try { i = MovInfo.Read(f); } catch { return new MovInfo(); }
-                try { if (i.TrueRaw) i.Bits = ZrawCore.DataBits(f); else if (i.Hevc) i.Bits = 10; } catch { }   // decodes one frame per RAW clip
+                try { if (i.Raw) i.Bits = ZrawCore.DataBits(f); else if (i.Hevc) i.Bits = 10; } catch { }   // decodes one frame per ZRAW clip
                 return i;
             }).ToList();
             BeginInvoke(new Action(() => AddClips(files, infos)));
@@ -539,6 +544,7 @@ public class ConvertPage : UserControl
     static string Kind(MovInfo i)
     {
         if (i.Hevc) return L.T("ZRAW H.265 10-bit");
+        if (i.Cineform) return i.Bits > 0 ? L.F("CineForm RAW {0}-bit", i.Bits) : "CineForm RAW";
         return i.Bits > 0 ? L.F("ZRAW Bayer {0}-bit", i.Bits) : "ZRAW Bayer";
     }
 
@@ -551,7 +557,7 @@ public class ConvertPage : UserControl
         Func<string, string> get = k => { string v; return m.TryGetValue(k, out v) && v.Trim().Length > 0 ? v.Trim() : null; };
         Func<string, double> num = v => { double d; return double.TryParse(new string(v.TakeWhile(ch => char.IsDigit(ch) || ch == '.').ToArray()), NumberStyles.Float, CultureInfo.InvariantCulture, out d) ? d : 0; };
         Action<string, string> add = (label, value) => { if (value != null) lines.Add(L.T(label) + ": " + value); };
-        string maker = get("CameraMaker"), model = get("CameraModel");   // "Z CAM" and "E2", "E2-F6", "E2-S6G"
+        string maker = get("CameraMaker") ?? get("com.apple.quicktime.make"), model = get("CameraModel") ?? get("com.apple.quicktime.model");   // "Z CAM" and "E2", "E2-F6", "E2-S6G"; CineForm RAW uses QuickTime's keys
         add("Camera", model != null ? (maker != null ? maker + " " : "") + model : null);
         add("Lens", get("lensType"));
         string focal = get("lensFocalLength");
@@ -577,17 +583,18 @@ public class ConvertPage : UserControl
     void AddClips(List<string> files, List<MovInfo> infos)
     {
         var known = new HashSet<string>(clips.Select(c => c.Path), StringComparer.OrdinalIgnoreCase);
-        int added = 0, other = 0, unknown = 0, hevc = 0;
+        int added = 0, other = 0, unknown = 0, hevc = 0, cineform = 0;
         for (int i = 0; i < files.Count; i++)
         {
             if (infos[i].Hevc && !infos[i].Convertible) { unknown++; continue; }
             if (!infos[i].Convertible) { other++; continue; }
             if (!known.Add(files[i])) continue;
             var info = infos[i];
-            var c = new Clip { Path = files[i], Info = info, T = new Thumb { Path = files[i], Raw = info.TrueRaw || info.Hevc } };
+            var c = new Clip { Path = files[i], Info = info, T = new Thumb { Path = files[i], Raw = info.Raw || info.Hevc } };
             string length = info.Fps > 0 ? TimeSpan.FromSeconds(info.Frames / info.Fps).ToString(@"m\:ss") : "";
             c.Row = grid.Rows[grid.Rows.Add(Path.GetFileName(c.Path), Kind(info), info.Frames.ToString(), length, L.T("Ready"), "")];
             if (info.Hevc) hevc++;
+            if (info.Cineform) cineform++;
             string card = ShotInfo(c.Path, info);   // on every cell, so it shows wherever the row is hovered
             foreach (DataGridViewCell cell in c.Row.Cells) cell.ToolTipText = card;
             c.Row.Tag = c.T;
@@ -600,8 +607,11 @@ public class ConvertPage : UserControl
         if (unknown > 0) Write(L.F("Left out {0} HEVC ZRAW {0:clip|clips} of a variant this version does not recognize.", unknown));
         if (added == 0) { if (other + unknown == 0) Write(L.T("No new ZRAW clips found.")); Summary(); return; }
         if (output.Text.Trim().Length == 0) output.Text = Path.Combine(Path.GetPathRoot(clips[clips.Count - added].Path), "zraw-decoded");   // default: a zraw-decoded folder at the root of the clips' drive
-        Write(hevc > 0 ? L.F("Added {0} ZRAW {0:clip|clips}: {1} RAW (converted to DNG) and {2} HEVC (copied to an H.265 .mov).", added, added - hevc, hevc)
-                       : L.F("Added {0} ZRAW {0:clip|clips}.", added));
+        int zraw = added - cineform;
+        if (zraw > 0)
+            Write(hevc > 0 ? L.F("Added {0} ZRAW {0:clip|clips}: {1} RAW (converted to DNG) and {2} HEVC (copied to an H.265 .mov).", zraw, zraw - hevc, hevc)
+                           : L.F("Added {0} ZRAW {0:clip|clips}.", zraw));
+        if (cineform > 0) Write(L.F("Added {0} CineForm RAW {0:clip|clips} (converted to DNG).", cineform));
         Summary();
     }
 
@@ -611,8 +621,8 @@ public class ConvertPage : UserControl
         var todo = clips.Where(c => c.Info.Convertible).ToList();
         if (todo.Count == 0) { status.Text = L.T("Drop ZRAW clips or folders anywhere in this window."); eta.Text = ""; return; }
         int frames = todo.Sum(c => c.Info.Frames), hevc = todo.Count(c => c.Info.Hevc);
-        double perFrame = format.SelectedIndex == 0 ? 3840 * 2160 * 1.5 / AverageRatio : format.SelectedIndex == 1 ? 6.9e6 : format.SelectedIndex == 2 ? 16.6e6 : 12.4e6;
-        double bytes = todo.Where(c => c.Info.TrueRaw).Sum(c => c.Info.Frames * perFrame) + todo.Where(c => c.Info.Hevc).Sum(c => (double)FileSize(c.Path));   // HEVC: about the clip's own size
+        double perFrame = format.SelectedIndex == 0 ? 3840 * 2160 * 1.5 / AverageRatio : format.SelectedIndex == 1 ? 6.0e6 : format.SelectedIndex == 2 ? 16.6e6 : 12.4e6;
+        double bytes = todo.Where(c => c.Info.Raw).Sum(c => c.Info.Frames * perFrame) + todo.Where(c => c.Info.Hevc).Sum(c => (double)FileSize(c.Path));   // HEVC: about the clip's own size
         status.Text = L.F("{0} {0:clip|clips}{1}, {2:N0} {2:frame|frames}, about {3:0.0} GB of output.",
             todo.Count, hevc > 0 ? " (" + (todo.Count - hevc) + " RAW, " + hevc + " HEVC)" : "", frames, bytes / 1e9);
         double fps = LastFps();
@@ -728,7 +738,8 @@ public class ConvertPage : UserControl
         // "Converting 3 clips to D:\out as Lossy CinemaDNG (Resolve) 3.0:1, denoise light."
         Write(L.F("Converting {0} {0:clip|clips} to {1} as {2}", todo.Count, outDir, format.Text) +
               (FixedQuality ? L.F(", fixed quality {0}", LevelLong[level.Value]) : format.SelectedIndex == 0 ? " " + RatioString() : "") +
-              (denoise.SelectedIndex > 0 ? L.T(denoise.SelectedIndex == 1 ? ", denoise light" : ", denoise strong") : "") + ".");
+              (DenoiseLevel > 0 ? L.T(DenoiseLevel == 1 ? ", denoise light" : ", denoise strong") : "") +
+              (RowNoise ? L.T(", row noise removed") : "") + ".");
         if (deleteSource.Checked) Write(L.T("Each source clip goes to the Recycle Bin once it converts with no errors and its new files check out on disk."));
         Settings.Save();
         NextBatch(engine, outDir);
@@ -754,8 +765,9 @@ public class ConvertPage : UserControl
         }
         if (scale.SelectedIndex == 1) sb.Append(" --scale half");
         if (scale.SelectedIndex == 2) sb.Append(" --scale quarter");
-        if (denoise.SelectedIndex == 1) sb.Append(" --denoise light");
-        if (denoise.SelectedIndex == 2) sb.Append(" --denoise strong");
+        if (DenoiseLevel == 1) sb.Append(" --denoise light");
+        if (DenoiseLevel == 2) sb.Append(" --denoise strong");
+        if (RowNoise) sb.Append(" --row-noise");
         if (colorMatrix.SelectedIndex == 1) sb.Append(" --zcam-dng-color");
         if (colorMatrix.SelectedIndex == 2) sb.Append(" --camera-color");
         if (colorMatrix.SelectedIndex == 3) sb.Append(" --videosuite-color");
@@ -859,6 +871,10 @@ public class ConvertPage : UserControl
         { @"^fixed quality ([\d.]+) x noise, ISO (\S+): scale ([\d.]+) from (\d+) frames$", L.T("fixed quality {0:0.00} x noise, ISO {1}: scale {2:0.00} from {3} {3:frame|frames}") },
         { @"^fixed quality ([\d.]+) x noise, ISO (\S+): scale ([\d.]+) from (\d+) denoised frames$", L.T("fixed quality {0:0.00} x noise, ISO {1}: scale {2:0.00} from {3} denoised {3:frame|frames}") },
         { @"^fixed quality: no frame could be measured, using ([\d.]+):1 instead$", L.T("fixed quality: no frame could be measured, using {0:0.0}:1 instead") },
+        { @"^gyro for Gyroflow: (\d+) readings in (.+)$", L.T("gyro for Gyroflow: {0} {0:reading|readings} in {1}") },
+        { @"^Gyroflow project: (\S+)$", L.T("Gyroflow project: {0}") },
+        { "^Gyroflow project: (\\S+), with your lens profile \"(.+)\"$", L.T("Gyroflow project: {0}, with your lens profile \"{1}\"") },
+        { @"^Gyroflow project: (\S+) \(no focal length recorded: pick a lens profile in Gyroflow\)$", L.T("Gyroflow project: {0} (no focal length recorded: pick a lens profile in Gyroflow)") },
     };
 
     static string EngineText(string line)

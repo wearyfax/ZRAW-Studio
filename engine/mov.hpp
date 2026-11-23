@@ -2,9 +2,12 @@
 // Same track selection as zraw-parser's process_zraw_old_raw.
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 #include <TinyMovFileLibrary.hpp>
+
+struct CineformClip;
 
 struct ZrawTrack
 {
@@ -13,6 +16,7 @@ struct ZrawTrack
     uint32_t scheme = 0;                // HEVC only: the 'zraw' box's third word, 1 on the clips we can unscramble
     std::vector<uint64_t> offsets, sizes;
     uint32_t timescale = 0, frame_duration = 0;   // fps = timescale / frame_duration (30000/1001 on the E2)
+    std::shared_ptr<const CineformClip> cineform;   // set for a CineForm RAW clip instead (cineform.hpp)
 
     double fps() const { return frame_duration ? (double)timescale / frame_duration : 0; }
 };

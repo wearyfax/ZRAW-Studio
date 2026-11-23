@@ -3,6 +3,7 @@
 #include "zrawcore.h"
 #include "player.hpp"
 #include "hevc_frame.hpp"
+#include "cineform.hpp"
 
 static thread_local std::string g_error;
 
@@ -35,6 +36,22 @@ static bool is_hevc(const wchar_t* path)
     return ParseZrawMov(path, z, err) && z.version == 0x45A32DEF;
 }
 
+// CineForm RAW (cineform.hpp): the clip, when it is one that has no ZRAW track
+static bool open_cineform(const wchar_t* path, MovZraw& m, CineformClip& c)
+{
+    std::string err;
+    return !ParseZrawMov(path, m, err) && OpenCineform(path, m, c, err);
+}
+
+static bool decode_cineform(const wchar_t* path, const MovZraw& m, const CineformClip& c, int frame, ZrawFrame& f, std::vector<uint16_t>& cfa, std::string& err)
+{
+    if (frame < 0 || frame >= (int)m.sizes.size()) { err = "frame out of range"; return false; }
+    std::vector<uint8_t> data((size_t)m.sizes[frame]);
+    std::ifstream in(std::filesystem::path(path), std::ios::binary);
+    if (!in.seekg((std::streamoff)m.offsets[frame]) || !in.read((char*)data.data(), (std::streamsize)data.size())) { err = "read failed"; return false; }
+    return DecodeCineformFrame(c, data.data(), data.size(), f, cfa, err);
+}
+
 ZRAWCORE_API int zr_clip_info_get(const wchar_t* path, zr_clip_info* out)
 try
 {
@@ -45,6 +62,13 @@ try
         HevcZraw z;
         if (!z.Open(path, err)) return fail(err);
         *out = {z.frames, z.fps, z.width, z.height, 10};
+        return 0;
+    }
+    MovZraw m;
+    CineformClip cf;
+    if (open_cineform(path, m, cf))
+    {
+        *out = {(int32_t)m.sizes.size(), m.fps() > 0 ? m.fps() : 29.97, (int32_t)cf.width, (int32_t)cf.height, cf.bits};
         return 0;
     }
     ZrawClip clip;
@@ -59,6 +83,9 @@ try
 {
     if (!path || !out) return fail("null argument");
     if (is_hevc(path)) { *out = 10; return 0; }
+    MovZraw m;
+    CineformClip cf;
+    if (open_cineform(path, m, cf)) { *out = cf.bits; return 0; }   // the recorder writes no padded depths
     std::string err;
     ZrawClip clip;
     std::vector<uint8_t> data;
@@ -86,18 +113,29 @@ try
         if (rgb_size < (int64_t)(z.width / 2) * (z.height / 2) * 3) return fail("buffer too small");
         return RenderHevcZrawFrame(z, frame, z.width / 2, z.height / 2, rgb, err) ? 0 : fail(err);
     }
-    ZrawClip clip;
-    if (!clip.Open(path, err)) return fail(err);
-    if (frame < 0 || frame >= clip.frames) return fail("frame out of range");
-    if (rgb_size < (int64_t)(clip.width / 2) * (clip.height / 2) * 3) return fail("buffer too small");
     std::vector<uint8_t> data;
     std::vector<uint16_t> cfa;
     ZrawFrame f;
-    if (!clip.Decode(frame, data, f, cfa, err)) return fail(err);
+    MovZraw m;
+    CineformClip cf;
+    if (open_cineform(path, m, cf))
+    {
+        if (rgb_size < (int64_t)(cf.width / 2) * (cf.height / 2) * 3) return fail("buffer too small");
+        if (!decode_cineform(path, m, cf, frame, f, cfa, err)) return fail(err);
+        if (f.width != cf.width || f.height != cf.height) return fail("frame size differs from the clip's");
+    }
+    else
+    {
+        ZrawClip clip;
+        if (!clip.Open(path, err)) return fail(err);
+        if (frame < 0 || frame >= clip.frames) return fail("frame out of range");
+        if (rgb_size < (int64_t)(clip.width / 2) * (clip.height / 2) * 3) return fail("buffer too small");
+        if (!clip.Decode(frame, data, f, cfa, err)) return fail(err);
+    }
     const PreviewSettings s = to_settings(settings);
-    float m[9];
-    PreviewMatrix(f, s.matrix, m);   // this frame's temperature; the players use the clip's first frame
-    PreviewLook(s, m).Render(f, cfa.data(), rgb);
+    float mat[9];
+    PreviewMatrix(f, s.matrix, mat);   // this frame's temperature; the players use the clip's first frame
+    PreviewLook(s, mat).Render(f, cfa.data(), rgb);
     return 0;
 }
 catch (...) { return fail_exception(); }

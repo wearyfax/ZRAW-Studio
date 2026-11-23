@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -23,12 +24,15 @@
 #include "portable.hpp"
 #endif
 
+struct CineformClip;
+
 struct MovZraw
 {
     int track_index = -1;      // position among the file's trak atoms
     uint32_t version = 0;      // 0x12EA78D2 = true RAW, 0x45A32DEF = encrypted HEVC
     std::vector<uint64_t> offsets, sizes;
     uint32_t timescale = 0, frame_duration = 0;
+    std::shared_ptr<const CineformClip> cineform;   // set for a CineForm RAW clip instead (cineform.hpp)
 
     double fps() const { return frame_duration ? (double)timescale / frame_duration : 0; }
 };
@@ -63,6 +67,43 @@ namespace movparse_detail
     {
         for (auto& a : atoms) if (!memcmp(a.type, type, 4)) return &a;
         return nullptr;
+    }
+
+    // Where each sample of a track lives, from its stbl's children `st`
+    inline bool SampleTable(const std::vector<Atom>& st, std::vector<uint64_t>& offsets, std::vector<uint64_t>& sizes, std::string& err)
+    {
+        const Atom *stsz = find(st, "stsz"), *stsc = find(st, "stsc"), *stco = find(st, "stco"), *co64 = find(st, "co64");
+        if (!stsz || !stsc || (!stco && !co64) || stsz->size < 12 || stsc->size < 8) { err = "no sample table"; return false; }
+        uint32_t fixed = be32(stsz->body + 4), count = be32(stsz->body + 8);
+        if (!fixed && stsz->size < 12 + 4ull * count) { err = "truncated stsz"; return false; }
+        sizes.resize(count);
+        for (uint32_t i = 0; i < count; ++i) sizes[i] = fixed ? fixed : be32(stsz->body + 12 + 4 * i);
+
+        std::vector<uint64_t> chunks;
+        const Atom* co = co64 ? co64 : stco;
+        if (co->size < 8) { err = "truncated chunk offsets"; return false; }
+        // HEVC ZRAW XORs the count and offsets with the box's version+flags word (0 in other files)
+        const uint32_t x = be32(co->body);
+        uint32_t nchunks = be32(co->body + 4) ^ x;
+        size_t width = co64 ? 8 : 4;
+        if (co->size < 8 + width * (uint64_t)nchunks) { err = "truncated chunk offsets"; return false; }
+        for (uint32_t i = 0; i < nchunks; ++i)
+            chunks.push_back(co64 ? be64(co->body + 8 + 8 * i) ^ (x ? 0xFFFFFFFF00000000ull | x : 0) : (uint64_t)(be32(co->body + 8 + 4 * i) ^ x));
+
+        // Sample-to-chunk runs: samples are stored back to back inside each chunk
+        uint32_t runs = be32(stsc->body + 4);
+        if (stsc->size < 8 + 12ull * runs || !runs) { err = "bad stsc"; return false; }
+        offsets.resize(count);
+        uint32_t s = 0;
+        for (uint32_t c = 0; c < nchunks && s < count; ++c)
+        {
+            uint32_t spc = 0;
+            for (uint32_t r = 0; r < runs && be32(stsc->body + 8 + 12 * r) <= c + 1; ++r) spc = be32(stsc->body + 8 + 12 * r + 4);
+            uint64_t off = chunks[c];
+            for (uint32_t k = 0; k < spc && s < count; ++k, ++s) { offsets[s] = off; off += sizes[s]; }
+        }
+        if (s != count) { err = "sample table mismatch"; return false; }
+        return true;
     }
 }
 
@@ -198,6 +239,8 @@ inline ClipTimecode ReadTimecode(const std::filesystem::path& path)
         if (!f.seekg((std::streamoff)off) || !f.read((char*)sample, 4)) continue;
         tc.start = be32(sample);
         tc.ok = tc.base > 0;
+        if (tc.reel.empty())   // CineForm RAW clips name the reel only in the clip metadata
+            for (auto& kv : ReadClipMeta(path)) if (kv.first == "reel") tc.reel = kv.second;
         return tc;
     }
     return tc;
@@ -292,8 +335,29 @@ inline std::vector<RawTag> ShotTags(const ClipShot& s)
     return t;
 }
 
-// What a DNG frame carries about time and shooting (zrawdng writes it unless --zraw-parser-exact)
-struct FrameStamp { const ClipTimecode* tc = nullptr; uint32_t frame = 0, fps_num = 0, fps_den = 0; const ClipShot* shot = nullptr; };
+// The camera's bad pixel list ((y << 16 | x) words, the 'dpc ' block's or CineForm's BADP) as a DNG
+// OpcodeList1 (tag 51008, big-endian) holding one FixBadPixelsList (DNG 1.3, opcode 5, flagged optional),
+// so raw processors repair those photosites while the raw data stays as recorded: Bayer phase 0 (RGGB,
+// red top left), the points as (row, column), no rectangles. The same layout the in-camera CinemaDNG
+// recorder writes (dsp_dng.c, bad_pixel_ops). Points outside w x h are left out; count 0 when none are left.
+inline RawTag BadPixelOpcodes(std::vector<uint32_t> yx, uint32_t w, uint32_t h)
+{
+    std::sort(yx.begin(), yx.end());
+    yx.erase(std::unique(yx.begin(), yx.end()), yx.end());
+    yx.erase(std::remove_if(yx.begin(), yx.end(), [&](uint32_t v) { return (v & 0xFFFF) >= w || (v >> 16) >= h; }), yx.end());
+    RawTag t{51008, 7, 0, {}};
+    if (yx.empty()) return t;
+    auto put = [&](uint32_t v) { for (int s = 24; s >= 0; s -= 8) t.data.push_back((uint8_t)(v >> s)); };
+    const uint32_t k = (uint32_t)yx.size();
+    for (uint32_t v : {1u, 5u, 0x01030000u, 1u, 12 + 8 * k, 0u, k, 0u}) put(v);   // opcodes; ID, version, flags, bytes; phase, points, rectangles
+    for (uint32_t v : yx) { put(v >> 16); put(v & 0xFFFF); }
+    t.count = (uint32_t)t.data.size();
+    return t;
+}
+
+// What a DNG frame carries about time and shooting (zrawdng writes it unless --zraw-parser-exact), and
+// the bad pixel opcodes (BadPixelOpcodes; none when count is 0)
+struct FrameStamp { const ClipTimecode* tc = nullptr; uint32_t frame = 0, fps_num = 0, fps_den = 0; const ClipShot* shot = nullptr; const RawTag* bad_pixels = nullptr; };
 
 // Finds the first video track whose single sample description is 'zraw' with a 'zraw' extension.
 inline bool ParseZrawMov(const std::filesystem::path& path, MovZraw& out, std::string& err)
@@ -337,34 +401,7 @@ inline bool ParseZrawMov(const std::filesystem::path& path, MovZraw& out, std::s
         z.timescale = be32(mdhd->body + (mdhd->body[0] == 1 ? 20 : 12));
         if (stts && stts->size >= 16 && be32(stts->body + 4) > 0) z.frame_duration = be32(stts->body + 12);
 
-        uint32_t fixed = be32(stsz->body + 4), count = be32(stsz->body + 8);
-        if (!fixed && stsz->size < 12 + 4ull * count) { err = "truncated stsz"; return false; }
-        z.sizes.resize(count);
-        for (uint32_t i = 0; i < count; ++i) z.sizes[i] = fixed ? fixed : be32(stsz->body + 12 + 4 * i);
-
-        std::vector<uint64_t> chunks;
-        const Atom* co = co64 ? co64 : stco;
-        // HEVC ZRAW XORs the count and offsets with the box's version+flags word (0 in other files)
-        const uint32_t x = be32(co->body);
-        uint32_t nchunks = be32(co->body + 4) ^ x;
-        size_t width = co64 ? 8 : 4;
-        if (co->size < 8 + width * (uint64_t)nchunks) { err = "truncated chunk offsets"; return false; }
-        for (uint32_t i = 0; i < nchunks; ++i)
-            chunks.push_back(co64 ? be64(co->body + 8 + 8 * i) ^ (x ? 0xFFFFFFFF00000000ull | x : 0) : (uint64_t)(be32(co->body + 8 + 4 * i) ^ x));
-
-        // Sample-to-chunk runs: samples are stored back to back inside each chunk
-        uint32_t runs = be32(stsc->body + 4);
-        if (stsc->size < 8 + 12ull * runs || !runs) { err = "bad stsc"; return false; }
-        z.offsets.resize(count);
-        uint32_t s = 0;
-        for (uint32_t c = 0; c < nchunks && s < count; ++c)
-        {
-            uint32_t spc = 0;
-            for (uint32_t r = 0; r < runs && be32(stsc->body + 8 + 12 * r) <= c + 1; ++r) spc = be32(stsc->body + 8 + 12 * r + 4);
-            uint64_t off = chunks[c];
-            for (uint32_t k = 0; k < spc && s < count; ++k, ++s) { z.offsets[s] = off; off += z.sizes[s]; }
-        }
-        if (s != count) { err = "sample table mismatch"; return false; }
+        if (!SampleTable(st, z.offsets, z.sizes, err)) return false;
         out = std::move(z);
         return true;
     }

@@ -51,7 +51,9 @@ On Linux, you can build the command-line converter yourself and convert on a ser
 
 Hover over a clip, in the list or on its thumbnail, to see how it was shot: lens, focal length, aperture, focus distance, ISO, shutter, frame rate, white balance and the camera's LUT.
 
-Each Bayer clip becomes a folder of DNG files plus a `.mov` with the audio and timecode. Drag the folder into DaVinci Resolve. Every DNG carries the camera's timecode, frame rate and reel name, so the clip keeps its original timecode in Resolve, and the settings it was shot with: ISO, shutter and, with an electronic lens, the lens name, focal length, f-stop and focus distance.
+Each Bayer clip becomes a folder of DNG files plus a `.mov` with the audio and timecode. Drag the folder into DaVinci Resolve. Every DNG carries the camera's timecode, frame rate and reel name, so the clip keeps its original timecode in Resolve, and the settings it was shot with: ISO, shutter and, with an electronic lens, the lens name, focal length, f-stop and focus distance. Every DNG also lists the camera's known hot pixels, for raw processors that repair them.
+
+When a clip carries gyro data, in a Z CAM metadata track or in a Gyroflow `.gcsv` file next to the clip, ZRAW Studio writes it beside the DNGs as `<clip name>.gcsv`, where Gyroflow finds it when you open the DNG sequence. It also writes `<clip name>_000000.gyroflow`, a Gyroflow project that Gyroflow's plugin in DaVinci Resolve loads by itself when you apply it to the DNG clip. The plugin can't read a clip's frame rate and length from DNG files, so the project gives it those, along with the lens: your own Gyroflow lens profile when one matches the clip's lens and focal length, otherwise a distortion-free lens at the clip's focal length. An H.265 ZRAW clip's `.mov` keeps the metadata track, so Gyroflow reads the gyro from the video itself.
 
 To see ZRAW thumbnails in File Explorer, open the **Tagger** tab and click **Install thumbnail engine**.
 
@@ -67,7 +69,7 @@ The **About** tab shows your version, checks for updates and opens the log folde
 
 ### Speed and file size
 
-The default 3:1 CinemaDNG takes about 4 MB per 4K frame, against 6.9 MB for lossless and 16.6 MB uncompressed. Its compression error is about a sixth of the noise the sensor already records, which is why it looks the same as lossless. Lossless and uncompressed CinemaDNG are there when you want them.
+The default 3:1 CinemaDNG takes about 4 MB per 4K frame, against about 6 MB for lossless and 16.6 MB uncompressed. Its compression error is about a sixth of the noise the sensor already records, which is why it looks the same as lossless. Lossless and uncompressed CinemaDNG are there when you want them.
 
 Compression runs on the GPU. With more than one graphics card you can tick several to share the work, and without a suitable GPU ZRAW Studio uses the CPU.
 
@@ -81,6 +83,8 @@ The Compression menu on the Convert tab has two modes:
 ### Denoise
 
 Denoise works on the raw Bayer data, on the GPU, before the DNGs are written. Each frame is merged with its neighbors using the camera's measured noise at the clip's ISO, and anything that moves keeps its own pixels, so nothing ghosts. Light takes out more than half the noise without softening edges, and Strong merges more frames. Denoise works best on tripod and gimbal shots, and conversion runs at about half speed with it on.
+
+The same list has Row noise, alone or combined with Light or Strong. It removes the faint horizontal lines a sensor adds to every frame, which show up when deep shadows are pushed several stops. Each row's offset is measured from the dark parts of the frame itself, so it needs no calibration and works with any camera. On the E2 it takes out a third to two thirds of the lines and adds under 1% of noise on 14-bit footage (about 5% on 12-bit lossless, which stays 12-bit). Rows where the shadows hold horizontal detail of their own, like brick or boards, are left alone rather than risk painting that detail across the frame. It doesn't add dynamic range: the lines are only about a seventh of the sensor noise, so removing them changes how deep shadows look, not how deep they go. With a GPU it costs little speed; without one, conversion runs at about half speed. On the command line, add `--row-noise`.
 
 ### Color
 

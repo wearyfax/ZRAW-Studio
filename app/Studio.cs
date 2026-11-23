@@ -763,9 +763,12 @@ class MovInfo
     public double Fps;
     public int Bits;              // bit depth the pixels really use (10 for HEVC; ZrawCore.DataBits for RAW), 0 = unknown
     public readonly Dictionary<string, string> Meta = new Dictionary<string, string>();   // Z CAM's clip metadata: iso, lensType, ... (prefixes dropped)
+    public bool Cineform;         // CineForm RAW from the E2's DSP recorder: a CFHD track whose first sample holds Bayer data
     public bool TrueRaw { get { return Codec == "zraw" && ZrawVersion == 0x12EA78D2; } }
     public bool Hevc { get { return Codec == "zraw" && ZrawVersion == 0x45A32DEF; } }
-    public bool Convertible { get { return TrueRaw || Hevc && Scheme == 1; } }
+    public bool Raw { get { return TrueRaw || Cineform; } }   // converted to DNG, previewed through zrawcore
+    public bool Convertible { get { return Raw || Hevc && Scheme == 1; } }
+    long firstSample;             // file offset of the video track's first sample
 
     static uint BE(byte[] b, int o) { return (uint)(b[o] << 24 | b[o + 1] << 16 | b[o + 2] << 8 | b[o + 3]); }
 
@@ -796,12 +799,27 @@ class MovInfo
                 }
                 pos += size;
             }
+            if (moov != null) Walk(moov, 0, moov.Length, info, new Track());
+            // CineForm is raw when the sample header says Bayer: INPUT_FORMAT (tag 71) 104 or 105 and
+            // ENCODED_FORMAT (84) 2, in 32-bit tag/value words; CineForm from other software is YUV or RGB
+            if (info.Codec == "CFHD" && info.firstSample > 0 && info.firstSample < end)
+            {
+                var s = new byte[96];
+                f.Position = info.firstSample;
+                int n = f.Read(s, 0, s.Length), input = 0, encoded = 0;
+                for (int p = 0; p + 4 <= n; p += 4)
+                {
+                    int tag = Math.Abs((int)(short)(s[p] << 8 | s[p + 1])), value = s[p + 2] << 8 | s[p + 3];
+                    if (tag == 71) input = value; else if (tag == 84) encoded = value;
+                    else if (tag == 2) p += 4 * value;   // INDEX: channel sizes, not tags
+                }
+                info.Cineform = (input == 104 || input == 105) && encoded == 2;
+            }
         }
-        if (moov != null) Walk(moov, 0, moov.Length, info, new Track());
         return info;
     }
 
-    class Track { public string Codec = ""; public uint Version, Scheme, Timescale, Duration; public int Samples; }
+    class Track { public string Codec = ""; public uint Version, Scheme, Timescale, Duration; public int Samples; public long First; }
 
     // moov/meta: QuickTime 'keys' (the names, "com.zcam.camera.iso" and so on) and 'ilst' (items
     // numbered by key, each with a 'data' box; type 1 is UTF-8 text). Same reading as the engine's ReadClipMeta.
@@ -853,9 +871,9 @@ class MovInfo
             {
                 var nt = new Track();
                 Walk(b, body, stop, info, nt);
-                if (nt.Codec == "zraw" || (info.Codec == "" && (nt.Codec == "hvc1" || nt.Codec == "hev1" || nt.Codec == "avc1")))
+                if (nt.Codec == "zraw" || (info.Codec == "" && (nt.Codec == "hvc1" || nt.Codec == "hev1" || nt.Codec == "avc1" || nt.Codec == "CFHD")))
                 {
-                    info.Codec = nt.Codec; info.ZrawVersion = nt.Version; info.Scheme = nt.Scheme; info.Frames = nt.Samples;
+                    info.Codec = nt.Codec; info.ZrawVersion = nt.Version; info.Scheme = nt.Scheme; info.Frames = nt.Samples; info.firstSample = nt.First;
                     if (nt.Duration > 0) info.Fps = (double)nt.Timescale / nt.Duration;
                 }
             }
@@ -864,6 +882,8 @@ class MovInfo
             else if (type == "mdhd" && size >= 32) t.Timescale = b[body] == 1 ? BE(b, body + 20) : BE(b, body + 12);
             else if (type == "stts" && size >= 24 && BE(b, body + 4) > 0) t.Duration = BE(b, body + 12);   // first entry's sample duration
             else if (type == "stsz" && size >= 20) t.Samples = (int)BE(b, body + 8);
+            else if (type == "stco" && size >= 20 && BE(b, body) == 0 && BE(b, body + 4) > 0) t.First = BE(b, body + 8);   // version+flags 0: HEVC ZRAW XORs its offsets
+            else if (type == "co64" && size >= 24 && BE(b, body) == 0 && BE(b, body + 4) > 0) t.First = (long)BE(b, body + 8) << 32 | BE(b, body + 12);
             else if (type == "stsd" && size >= 24)
             {
                 t.Codec = Encoding.ASCII.GetString(b, body + 12, 4);

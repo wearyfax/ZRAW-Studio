@@ -206,14 +206,12 @@ namespace camera_color_detail
     }
 }
 
-// The camera's matrix for one frame (white-balanced camera RGB -> linear Rec.709) and the shot's
-// temperature. With `fixed`, that matrix replaces it (rows scaled to sum to 1); with `ours`, ZRAW
-// Studio's own pair, blended at the shot's temperature, replaces it. Either way the 'ccm ' block still
-// supplies the temperature. False when the frame has no usable 'ccm ' block.
-inline bool FrameMatrix(const ZrawFrame& f, camera_color_detail::M3& ccm, int& now, const camera_color_detail::M3* fixed = nullptr, bool ours = false)
+// The camera's own matrix for a ZRAW frame, from its 'ccm ' block: the calibrated records blended at
+// the shot's temperature (the first record's), linearly in mired. False without a usable block.
+inline bool FrameCalibration(const ZrawFrame& f, camera_color_detail::M3& ccm, int& now)
 {
     using namespace camera_color_detail;
-    if (!f.ccm || f.ccm_size < 4 || !f.awb_r || !f.awb_g || !f.awb_b) return false;
+    if (!f.ccm || f.ccm_size < 4) return false;
     const uint32_t count = (uint32_t)f.ccm[0] << 24 | (uint32_t)f.ccm[1] << 16 | (uint32_t)f.ccm[2] << 8 | f.ccm[3];
     const size_t n = (f.ccm_size - 4) / 16 * 16;
     if (count == 0 || count > 10 || n < 40 * (size_t)count) return false;
@@ -242,7 +240,6 @@ inline bool FrameMatrix(const ZrawFrame& f, camera_color_detail::M3& ccm, int& n
     if (cal.empty() || !now) return false;
     std::sort(cal.begin(), cal.end(), [](const Cal& a, const Cal& b) { return a.cct < b.cct; });
 
-    // Blend the two calibrations around the shot's temperature, linearly in mired
     ccm = cal.front().m;
     if (now >= cal.back().cct) ccm = cal.back().m;
     else
@@ -252,6 +249,28 @@ inline bool FrameMatrix(const ZrawFrame& f, camera_color_detail::M3& ccm, int& n
                 double w = (1.0 / now - 1.0 / cal[i + 1].cct) / (1.0 / cal[i].cct - 1.0 / cal[i + 1].cct);
                 for (int k = 0; k < 9; ++k) ccm[k] = w * cal[i].m[k] + (1 - w) * cal[i + 1].m[k];
             }
+    return true;
+}
+
+// The camera's matrix for one frame (white-balanced camera RGB -> linear Rec.709) and the shot's
+// temperature. With `fixed`, that matrix replaces it (rows scaled to sum to 1); with `ours`, ZRAW
+// Studio's own pair, blended at the shot's temperature, replaces it. Either way the 'ccm ' block still
+// supplies the temperature. False when the frame has no usable 'ccm ' block.
+// CineForm RAW frames have no 'ccm ' block: the temperature comes from the sample's metadata (f.kelvin),
+// and the camera's matrix is the one the ISP was applying to the frame (COLM, f.isp_matrix). That is the
+// camera's picture, not its calibration: at 4600 K it differed from the 'ccm ' blend of a ZRAW clip of
+// the same scene by up to 0.11 per entry.
+inline bool FrameMatrix(const ZrawFrame& f, camera_color_detail::M3& ccm, int& now, const camera_color_detail::M3* fixed = nullptr, bool ours = false)
+{
+    using namespace camera_color_detail;
+    if (!f.awb_r || !f.awb_g || !f.awb_b) return false;
+    if (!f.ccm && f.kelvin > 0)
+    {
+        if (f.kelvin < 1000 || f.kelvin > 20000 || (!fixed && !ours && !f.has_isp_matrix)) return false;
+        now = f.kelvin;
+        for (int k = 0; k < 9; ++k) ccm[k] = f.isp_matrix[k];
+    }
+    else if (!FrameCalibration(f, ccm, now)) return false;
     if (fixed)
         for (int i = 0; i < 3; ++i)
         {
@@ -276,14 +295,15 @@ inline bool CameraDngColor(const ZrawFrame& f, DngColor& out, const camera_color
 }
 
 // The DNG color tags for one frame. False for Fixed, or when the frame has no usable 'ccm ' block
-// (the caller then writes zraw-parser's fixed matrices).
+// (the caller then writes zraw-parser's fixed matrices). A CineForm RAW frame without the ISP's matrix
+// gets ZRAW Studio's own for Camera.
 inline bool FrameDngColor(const ZrawFrame& f, ColorSource source, DngColor& out)
 {
     using namespace camera_color_detail;
     switch (source)
     {
         case ColorSource::Ours: return CameraDngColor(f, out, nullptr, true);
-        case ColorSource::Camera: return CameraDngColor(f, out);
+        case ColorSource::Camera: return CameraDngColor(f, out) || (f.kelvin > 0 && CameraDngColor(f, out, nullptr, true));
         case ColorSource::VideoSuite: return CameraDngColor(f, out, &kVideoSuite);
         default: return false;
     }
@@ -297,7 +317,7 @@ inline bool PreviewSourceMatrix(const ZrawFrame& f, ColorSource source, double o
     M3 ccm;
     int now;
     bool ok = source == ColorSource::Ours ? FrameMatrix(f, ccm, now, nullptr, true)
-            : source == ColorSource::Camera ? FrameMatrix(f, ccm, now)
+            : source == ColorSource::Camera ? FrameMatrix(f, ccm, now) || (f.kelvin > 0 && FrameMatrix(f, ccm, now, nullptr, true))
             : source == ColorSource::VideoSuite ? FrameMatrix(f, ccm, now, &kVideoSuite)
             : false;
     if (ok) for (int k = 0; k < 9; ++k) out[k] = ccm[k];

@@ -1,5 +1,6 @@
-// Hot and dead pixel removal for the previews. DNG conversion never uses this: its output must stay
-// byte-identical to zraw-parser's.
+// Hot and dead pixel removal for the previews. DNG conversion doesn't change pixels: it writes the
+// camera's list into each DNG as a FixBadPixelsList opcode (BadPixelOpcodes in movparse.hpp), and the
+// raw processor repairs them.
 //
 // Two sources, merged:
 //  - The camera's defect list: the 'dpc' block in frame 0. Entries are little-endian (y << 16 | x) in
@@ -20,26 +21,10 @@
 // Camera list from a frame's 'dpc' block (all tables, bright and dark), as linear CFA indices
 inline void AddCameraDefects(const ZrawFrame& f, int W, int H, std::vector<uint32_t>& out)
 {
-    const uint8_t* p = f.dpc;
-    size_t n = f.dpc_size, q = 0;
-    auto be32 = [&](uint32_t& v) { if (!p || q + 4 > n) return false; v = (uint32_t)p[q] << 24 | (uint32_t)p[q + 1] << 16 | (uint32_t)p[q + 2] << 8 | p[q + 3]; q += 4; return true; };
-    auto entry = [&](void) {
-        if (q + 4 > n) return;
-        uint32_t le = (uint32_t)p[q] | (uint32_t)p[q + 1] << 8 | (uint32_t)p[q + 2] << 16 | (uint32_t)p[q + 3] << 24;
-        q += 4;
-        uint32_t x = le & 0xFFFF, y = le >> 16;
-        if ((int)x < W && (int)y < H) out.push_back(y * (uint32_t)W + x);
-    };
-    uint32_t tables, iso, count;
-    if (!be32(tables)) return;
-    for (uint32_t t = 0; t < tables && t < 32; ++t)
+    for (uint32_t yx : CameraDefects(f))
     {
-        if (!be32(iso)) return;
-        for (int kind = 0; kind < 2; ++kind)   // bright, then dark
-        {
-            if (!be32(count)) return;
-            for (uint32_t i = 0; i < count; ++i) entry();
-        }
+        const uint32_t x = yx & 0xFFFF, y = yx >> 16;
+        if ((int)x < W && (int)y < H) out.push_back(y * (uint32_t)W + x);
     }
 }
 

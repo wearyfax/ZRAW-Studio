@@ -25,9 +25,36 @@ struct ZrawFrame
     size_t dpc_size = 0;
     const uint8_t* ccm = nullptr;       // the camera's color matrices, AES encrypted (camera_color.hpp reads them)
     size_t ccm_size = 0;
+    int kelvin = 0;                     // CineForm RAW (cineform.hpp): the shot's color temperature, which ZRAW keeps in 'ccm '
+    float isp_matrix[9] = {};           // CineForm RAW: the color matrix the ISP was applying for the frame (COLM), when the sample has one
+    bool has_isp_matrix = false;
 
     int bits() const { return 8 + 2 * (int)bitdepth_code; }
 };
+
+// The camera's bad pixel list from a frame's 'dpc ' block (frame 0 on the E2), every table, bright and
+// dark: little-endian (y << 16 | x) words in final CFA coordinates. Block layout: big-endian table count,
+// then per table its tag (an ISO), a bright count and its words, a dark count and its words.
+inline std::vector<uint32_t> CameraDefects(const ZrawFrame& f)
+{
+    std::vector<uint32_t> out;
+    const uint8_t* p = f.dpc;
+    size_t n = f.dpc_size, q = 0;
+    auto be32 = [&](uint32_t& v) { if (!p || q + 4 > n) return false; v = (uint32_t)p[q] << 24 | (uint32_t)p[q + 1] << 16 | (uint32_t)p[q + 2] << 8 | p[q + 3]; q += 4; return true; };
+    uint32_t tables, tag, count;
+    if (!be32(tables)) return out;
+    for (uint32_t t = 0; t < tables && t < 32; ++t)
+    {
+        if (!be32(tag)) return out;
+        for (int kind = 0; kind < 2; ++kind)   // bright, then dark
+        {
+            if (!be32(count)) return out;
+            for (uint32_t i = 0; i < count && q + 4 <= n; ++i, q += 4)
+                out.push_back((uint32_t)p[q] | (uint32_t)p[q + 1] << 8 | (uint32_t)p[q + 2] << 16 | (uint32_t)p[q + 3] << 24);
+        }
+    }
+    return out;
+}
 
 namespace zraw_detail
 {

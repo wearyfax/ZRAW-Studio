@@ -768,6 +768,7 @@ namespace lossy
     struct Options { double ratio = 3.0; uint32_t fps_num = 0, fps_den = 0; const DngColor* color = nullptr;   // color: camera_color.hpp
                      const ClipTimecode* tc = nullptr; uint32_t frame = 0;                       // timecode of the clip's first frame, this frame's number
                      const ClipShot* shot = nullptr;                                             // lens, f-number, ISO, shutter (movparse.hpp)
+                     const RawTag* bad_pixels = nullptr;                                         // OpcodeList1 (BadPixelOpcodes in movparse.hpp)
                      double quality_scale = 0, min_ratio = 2, max_ratio = 8; };   // quality_scale > 0: fixed quality, within the ratio caps
 
     // Encodes one frame and writes it as a lossy CinemaDNG. `state` carries the quantization
@@ -820,7 +821,9 @@ namespace lossy
         w.longs(323, {f.height});
         w.shorts(33421, {2, 2});
         w.bytes(33422, {0, 1, 1, 2});
-        w.bytes(50706, {1, 2, 0, 0});                        // DNGVersion, as Blackmagic writes it
+        const bool ops = o.bad_pixels && o.bad_pixels->count;
+        w.bytes(50706, {1, (uint8_t)(ops ? 3 : 2), 0, 0});   // DNGVersion, as Blackmagic writes it; 1.3 with an opcode list
+        if (ops) w.add(51008, 7, o.bad_pixels->count, o.bad_pixels->data.data());
         w.ascii(50708, "Z CAM E2");
         w.add(50712, 3, 4096, cv.to_linear);                 // LinearizationTable: the coding curve
         w.shorts(50713, {2, 2});

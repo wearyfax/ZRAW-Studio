@@ -126,7 +126,7 @@ public class ThumbView : ScrollableControl
         {
             Bitmap big = null;
             if (t.Raw)
-                try { var mi = MovInfo.Read(t.Path); if (mi.TrueRaw || mi.Hevc && mi.Convertible) big = ZrawCore.Render(t.Path, mi.Frames / 10); } catch { }   // frame 10% in, like Explorer; HEVC ZRAW decoded by Windows
+                try { var mi = MovInfo.Read(t.Path); if (mi.Raw || mi.Hevc && mi.Convertible) big = ZrawCore.Render(t.Path, mi.Frames / 10); } catch { }   // frame 10% in, like Explorer; HEVC ZRAW decoded by Windows
             if (big == null) big = ZrawCore.ShellThumb(t.Path, CacheW);
             using (big) small = ZrawCore.Shrink(big, CacheW, CacheH);
             lock (cache) cache[t.Path] = small;

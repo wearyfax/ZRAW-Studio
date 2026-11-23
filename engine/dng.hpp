@@ -183,7 +183,9 @@ inline void SetDngTags(tinydngwriter::DNGImage& img, const ZrawFrame& f, uint32_
 
     img.SetBlackLevelRepeatDim(2, 2);
     img.SetBlackLevel(4, f.black);
-    img.SetDNGVersion(1, 2, 0, 0);
+    const bool ops = stamp && !exact && stamp->bad_pixels && stamp->bad_pixels->count;
+    img.SetDNGVersion(1, ops ? 3 : 2, 0, 0);   // opcode lists came with DNG 1.3
+    if (ops) img.SetCustomField(51008, tinydngwriter::TIFF_UNDEFINED, stamp->bad_pixels->count, stamp->bad_pixels->data.data());
     img.SetCFARepeatPatternDim(2, 2);
     uint8_t pattern[4] = {0, 1, 1, 2};
     img.SetCFAPattern(4, pattern);
@@ -222,6 +224,6 @@ inline bool WriteDng(const std::string& path, const ZrawFrame& f, std::vector<ui
     // Same layout trick as SetImageDataJpeg: each pair of CFA rows becomes one row twice as wide
     const uint8_t* jpeg;
     size_t jpeg_len;
-    if (!FastLj92Encode(cfa.data(), (int)w * 2, (int)h / 2, f.bits(), jpeg, jpeg_len)) { err = "pixel value out of range"; return false; }
+    if (!FastLj92Encode(cfa.data(), (int)w * 2, (int)h / 2, f.bits(), jpeg, jpeg_len, exact)) { err = "pixel value out of range"; return false; }
     return WriteDngWithStandIn(path, img, jpeg, jpeg_len, err, written);
 }
