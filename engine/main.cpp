@@ -34,6 +34,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <functional>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -572,7 +573,7 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     if (!o.exact && o.scale == DngScale::Full)
     {
         bad_pixels = BadPixelOpcodes(defects, frame_w, frame_h);
-        if (!o.progress) fprintf(stderr, "bad pixels: %u from the camera's list, marked in every DNG\n", bad_pixels.count ? (bad_pixels.count - 32) / 8 : 0);
+        if (!o.progress && bad_pixels.count) fprintf(stderr, "bad pixels: %u from the camera's list, marked in every DNG\n", (bad_pixels.count - 32) / 8);
     }
     // For --delete-originals: each frame's output path, the bytes written for it, and the source clip's size before conversion
     std::vector<fs::path> dngs(count);
@@ -875,11 +876,15 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     {
         uint32_t w = frame_w, h = frame_h;
         for (int i = 0; i < halvings(o); ++i) { w = (w & ~3u) / 2; h = (h & ~3u) / 2; }   // as DownscaleRawTwice
-        std::string model = "E2", lens_name;   // the camera model, for matching the user's lens profiles
+        std::string model = "E2", crop, lens_name;   // the camera model, for matching the user's lens profiles
         for (auto& kv : ReadClipMeta(clip))
+        {
             if ((kv.first == "CameraModel" || kv.first == "com.apple.quicktime.model") && !kv.second.empty()) model = kv.second;
+            if (kv.first == "com.zcam.cineform.crop") crop = kv.second;
+        }
         const fs::path project = dir / (dngs[0].stem().string() + ".gyroflow");
-        if (!WriteGyroflowProject(project, dngs[0], gcsv, gyro, w, h, count, (double)z.timescale / z.frame_duration, model, shot.lens, shot.focal_mm, lens_name))
+        if (!WriteGyroflowProject(project, dngs[0], gcsv, gyro, w, h, count, (double)z.timescale / z.frame_duration, model, shot.lens, shot.focal_mm,
+                                  FrameSpanMm(model, frame_w, crop), lens_name))
             fprintf(stderr, "could not write %s\n", project.string().c_str());
         else if (!lens_name.empty()) fprintf(stderr, "Gyroflow project: %s, with your lens profile \"%s\"\n", project.filename().string().c_str(), lens_name.c_str());
         else fprintf(stderr, "Gyroflow project: %s%s\n", project.filename().string().c_str(), shot.focal_mm > 0 ? "" : " (no focal length recorded: pick a lens profile in Gyroflow)");
@@ -1006,15 +1011,28 @@ static int cmd_convert(int argc, char** argv)
     if (inputs.empty() || o.out.empty() || o.threads < 1) { fprintf(stderr, "usage: %s", kConvertUsage); return 2; }
 
     std::vector<fs::path> clips;
-    for (auto& in : inputs)
-    {
-        if (fs::is_directory(in))
+    // A folder's .mov and .zraw files and its subfolders', as the app's Collect does (a card's DCIM keeps
+    // clips in A001 and so on). Skipped: folders holding DNGs (earlier output), dot folders, folders we may
+    // not read (a card's System Volume Information).
+    std::function<void(const fs::path&)> collect = [&](const fs::path& dir) {
+        std::error_code ec;
+        std::vector<fs::path> files, dirs;
+        for (fs::directory_iterator it(dir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
         {
-            for (auto& e : fs::directory_iterator(in))
-                if (e.is_regular_file() && (_stricmp(e.path().extension().string().c_str(), ".mov") == 0 || _stricmp(e.path().extension().string().c_str(), ".zraw") == 0)) clips.push_back(e.path());
+            const fs::path& p = it->path();
+            const std::string ext = p.extension().string();
+            if (it->is_directory(ec)) { if (p.filename().string()[0] != '.') dirs.push_back(p); }
+            else if (!_stricmp(ext.c_str(), ".dng")) return;
+            else if (!_stricmp(ext.c_str(), ".mov") || !_stricmp(ext.c_str(), ".zraw")) files.push_back(p);
         }
+        std::sort(files.begin(), files.end());
+        std::sort(dirs.begin(), dirs.end());
+        clips.insert(clips.end(), files.begin(), files.end());
+        for (auto& d : dirs) collect(d);
+    };
+    for (auto& in : inputs)
+        if (fs::is_directory(in)) collect(in);
         else clips.push_back(in);
-    }
     std::sort(clips.begin(), clips.end());
 
     if (o.delete_permanently && !o.delete_originals) { fprintf(stderr, "--permanent requires --delete-originals\n"); return 2; }

@@ -290,6 +290,8 @@ inline bool DecodeCineformFrame(const CineformClip& clip, const uint8_t* p, size
     fr.kelvin = (int)num(s.pair("ColorTemperature"));
     if (fr.kelvin <= 0) fr.kelvin = (int)num(s.pair("WhiteBalanceKelvin"));
     if (fr.kelvin <= 0) fr.kelvin = clip.kelvin;
+    const std::string model = s.pair("Model");   // "E2", "E2-F6"...; none on the first test clips, all E2
+    fr.other_sensor = !model.empty() && model != "E2";
     if (s.has_colm)
     {
         fr.has_isp_matrix = true;

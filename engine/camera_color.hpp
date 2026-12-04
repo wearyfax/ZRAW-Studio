@@ -296,10 +296,12 @@ inline bool CameraDngColor(const ZrawFrame& f, DngColor& out, const camera_color
 
 // The DNG color tags for one frame. False for Fixed, or when the frame has no usable 'ccm ' block
 // (the caller then writes zraw-parser's fixed matrices). A CineForm RAW frame without the ISP's matrix
-// gets ZRAW Studio's own for Camera.
+// gets ZRAW Studio's own for Camera. Ours on another sensor than the E2's (f.other_sensor) is Camera,
+// since our matrices were measured on an E2.
 inline bool FrameDngColor(const ZrawFrame& f, ColorSource source, DngColor& out)
 {
     using namespace camera_color_detail;
+    if (source == ColorSource::Ours && f.other_sensor) source = ColorSource::Camera;
     switch (source)
     {
         case ColorSource::Ours: return CameraDngColor(f, out, nullptr, true);
@@ -316,6 +318,7 @@ inline bool PreviewSourceMatrix(const ZrawFrame& f, ColorSource source, double o
     using namespace camera_color_detail;
     M3 ccm;
     int now;
+    if (source == ColorSource::Ours && f.other_sensor) source = ColorSource::Camera;   // as FrameDngColor
     bool ok = source == ColorSource::Ours ? FrameMatrix(f, ccm, now, nullptr, true)
             : source == ColorSource::Camera ? FrameMatrix(f, ccm, now) || (f.kelvin > 0 && FrameMatrix(f, ccm, now, nullptr, true))
             : source == ColorSource::VideoSuite ? FrameMatrix(f, ccm, now, &kVideoSuite)

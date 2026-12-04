@@ -157,7 +157,8 @@ inline void SetDngTags(tinydngwriter::DNGImage& img, const ZrawFrame& f, uint32_
     img.SetResolutionUnit(tinydngwriter::RESUNIT_NONE);
     // zraw-parser's description in --zraw-parser-exact files, so they stay byte-identical; ours otherwise
     img.SetImageDescription(exact ? "[Storyboard Creativity] ZRAW -> DNG converter generated image." : "[ZRAW STUDIO] ZRAW -> DNG converter generated image");
-    img.SetUniqueCameraModel("Z CAM E2");   // the original hard-codes E2 too; the model could be read from the MOV metadata
+    // zraw-parser writes "Z CAM E2" for every clip; ours names the clip's camera
+    img.SetUniqueCameraModel(exact || !stamp ? "Z CAM E2" : DngCameraModel(stamp->shot).c_str());
 
     if (color)
     {

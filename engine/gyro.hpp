@@ -471,6 +471,21 @@ inline std::string CalibratedLensProfile(const std::string& model, const std::st
     return best;
 }
 
+// How many millimeters of the sensor a recorded frame of width w spans, for the pinhole lens below.
+// E2: 17.3, the Four Thirds width, across the frame; that matches Gyroflow's two E2-M4 calibrations of an
+// Olympus 12 mm at 3840x2160 (fx 2652 and 2683). E2-F6 (IMX410, 6064 photosites of 5.94 um): the modes
+// read 6064, 5760 (6064 scaled by the VI), 3032 and 2020 wide span the whole 36.02 mm; other widths are
+// crops at 5.94 um a photosite. `crop` is dsp_cineform's com.zcam.cineform.crop, "x,y WxH of WrxHr",
+// when it cut the raw frame (Wr) down to w.
+inline double FrameSpanMm(const std::string& model, uint32_t w, const std::string& crop)
+{
+    if (model.find("F6") == std::string::npos || !w) return 17.3;
+    unsigned x, y, cw, ch, rw = 0, rh;
+    if (sscanf(crop.c_str(), "%u,%u %ux%u of %ux%u", &x, &y, &cw, &ch, &rw, &rh) != 6 || !rw) rw = w;
+    const double raw_mm = (rw == 6064 || rw == 5760 || rw == 3032 || rw == 2020) ? 36.02 : rw * 0.00594;
+    return raw_mm * w / rw;
+}
+
 // A Gyroflow project for a DNG sequence, written as <first frame's name>.gyroflow beside it. Gyroflow's
 // OpenFX plugin reads a clip's size, frame rate and length from the media file, and a DNG isn't one it
 // reads (UnsupportedFormat), so in Resolve it can't stabilize a DNG sequence on its own. Before that it
@@ -478,12 +493,11 @@ inline std::string CalibratedLensProfile(const std::string& model, const std::st
 // a project supplies those values (video_info), the motion data (gyro_source: the .gcsv) and the lens.
 // The lens is the user's own calibration of it when Gyroflow has one (CalibratedLensProfile; `lens_name`
 // gets its name), else a pinhole camera with no distortion at the clip's recorded focal length (focal_mm,
-// 0 for none: then the project has no lens and the plugin's profile is used), at width / 17.3 pixels per
-// mm, the E2's Four Thirds sensor width across the frame. That matches Gyroflow's two E2-M4 calibrations
-// of an Olympus 12 mm at 3840x2160 (fx 2652 and 2683). False if the file can't be written.
+// 0 for none: then the project has no lens and the plugin's profile is used), at width / span_mm pixels
+// per mm (FrameSpanMm). False if the file can't be written.
 inline bool WriteGyroflowProject(const std::filesystem::path& path, const std::filesystem::path& first_frame, const std::filesystem::path& gcsv,
                                  const GyroLog& g, uint32_t w, uint32_t h, int frames, double fps, const std::string& model, const std::string& lens,
-                                 double focal_mm, std::string& lens_name)
+                                 double focal_mm, double span_mm, std::string& lens_name)
 {
     const std::string calibrated = CalibratedLensProfile(model, lens, focal_mm, w, h, lens_name);
     auto str = [](const std::filesystem::path& p) {
@@ -505,13 +519,13 @@ inline bool WriteGyroflowProject(const std::filesystem::path& path, const std::f
     if (!calibrated.empty()) j += "  \"calibration_data\": " + calibrated + ",\n";
     else if (focal_mm > 0)
     {
-        const double f = focal_mm * w / 17.3;
+        const double f = focal_mm * w / span_mm;
         snprintf(num, sizeof num,
-                 "  \"calibration_data\": { \"name\": \"Z CAM E2, %g mm (pinhole from the clip's focal length)\", \"camera_brand\": \"Z CAM\", \"camera_model\": \"E2\",\n"
+                 "  \"calibration_data\": { \"name\": \"Z CAM %s, %g mm (pinhole from the clip's focal length)\", \"camera_brand\": \"Z CAM\", \"camera_model\": \"%s\",\n"
                  "    \"calibrator_version\": \"ZRAW Studio\", \"calib_dimension\": { \"w\": %u, \"h\": %u }, \"orig_dimension\": { \"w\": %u, \"h\": %u },\n"
                  "    \"input_horizontal_stretch\": 1.0, \"input_vertical_stretch\": 1.0, \"distortion_model\": \"opencv_standard\",\n"
                  "    \"fisheye_params\": { \"RMS_error\": 0.0, \"camera_matrix\": [[%.3f, 0.0, %.1f], [0.0, %.3f, %.1f], [0.0, 0.0, 1.0]], \"distortion_coeffs\": [0, 0, 0, 0, 0, 0, 0, 0] } },\n",
-                 focal_mm, w, h, w, h, f, w / 2.0, f, h / 2.0);
+                 model.c_str(), focal_mm, model.c_str(), w, h, w, h, f, w / 2.0, f, h / 2.0);
         j += num;
     }
     if (readout > 0) { snprintf(num, sizeof num, "  \"stabilization\": { \"frame_readout_time\": %.3f },\n", readout); j += num; }

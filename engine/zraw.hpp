@@ -28,6 +28,7 @@ struct ZrawFrame
     int kelvin = 0;                     // CineForm RAW (cineform.hpp): the shot's color temperature, which ZRAW keeps in 'ccm '
     float isp_matrix[9] = {};           // CineForm RAW: the color matrix the ISP was applying for the frame (COLM), when the sample has one
     bool has_isp_matrix = false;
+    bool other_sensor = false;          // CineForm RAW from another body than the E2 (its Model pair): ZRAW Studio's matrices don't apply
 
     int bits() const { return 8 + 2 * (int)bitdepth_code; }
 };

@@ -824,7 +824,7 @@ namespace lossy
         const bool ops = o.bad_pixels && o.bad_pixels->count;
         w.bytes(50706, {1, (uint8_t)(ops ? 3 : 2), 0, 0});   // DNGVersion, as Blackmagic writes it; 1.3 with an opcode list
         if (ops) w.add(51008, 7, o.bad_pixels->count, o.bad_pixels->data.data());
-        w.ascii(50708, "Z CAM E2");
+        w.ascii(50708, DngCameraModel(o.shot).c_str());
         w.add(50712, 3, 4096, cv.to_linear);                 // LinearizationTable: the coding curve
         w.shorts(50713, {2, 2});
         // Black and white levels apply after linearization, in the curve's 16-bit domain (12-bit x 16, 14-bit x 4)

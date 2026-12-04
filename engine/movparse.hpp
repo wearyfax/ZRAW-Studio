@@ -268,7 +268,14 @@ inline void TimecodeBytes(const ClipTimecode& tc, uint32_t frame, uint8_t out[8]
 // How the clip was shot, from its metadata, for reference in the DNGs: lens name, focal length,
 // f-number and focus distance (only with an electronic lens), ISO and shutter. Z CAM records these
 // once per clip, so every frame gets the same values; 0 or empty means not recorded.
-struct ClipShot { std::string lens; double focal_mm = 0, fnumber = 0, focus_mm = 0; uint32_t iso = 0, shutter_num = 0, shutter_den = 0; };
+struct ClipShot { std::string lens, model; double focal_mm = 0, fnumber = 0, focus_mm = 0; uint32_t iso = 0, shutter_num = 0, shutter_den = 0; };
+
+// The DNG's UniqueCameraModel: "Z CAM " and the clip's model, "Z CAM E2" when the clip doesn't say
+inline std::string DngCameraModel(const ClipShot* s)
+{
+    const std::string m = s && !s->model.empty() ? s->model : "E2";
+    return m.compare(0, 6, "Z CAM ") ? "Z CAM " + m : m;
+}
 
 inline ClipShot ReadClipShot(const std::filesystem::path& path, uint32_t fps_num, uint32_t fps_den)
 {
@@ -290,6 +297,7 @@ inline ClipShot ReadClipShot(const std::filesystem::path& path, uint32_t fps_num
             else if (atof(c) > 0) { s.shutter_num = (uint32_t)(atof(c) * 1000 + 0.5); s.shutter_den = 1000; }
         }
         else if (kv.first == "shutterAngle") angle = atof(c);                                // "180°"
+        else if ((kv.first == "CameraModel" || kv.first == "com.apple.quicktime.model") && !v.empty()) s.model = v;   // "E2", "E2-F6"
     }
     if (!s.shutter_den && angle > 0 && fps_num && fps_den)   // exposure = angle / 360 / fps
     {
