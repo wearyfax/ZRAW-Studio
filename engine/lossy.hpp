@@ -498,19 +498,51 @@ namespace lossy
     // the bit depth stands in for it; 12-bit LN footage keeps the normal floor.
     // ponytail: measured at ISO 500 only; an LN ISO series would replace the factor with a table.
     struct Noise { double a, floor2; };
+
+    // A floor table's value at iso: interpolated in log ISO, held at the ends
+    template <int N> inline double FloorAt(const double (&t)[N][2], double iso)
+    {
+        double f = iso <= t[0][0] ? t[0][1] : t[N - 1][1];
+        for (int i = 0; i + 1 < N; ++i)
+            if (iso > t[i][0] && iso <= t[i + 1][0])
+                f = t[i][1] * std::pow(t[i + 1][1] / t[i][1], std::log(iso / t[i][0]) / std::log(t[i + 1][0] / t[i][0]));
+        return f;
+    }
+
     inline Noise E2Noise(double iso, int bits = 12)
     {
         static const double low[][2] = {{500, 0.76}, {800, 1.00}, {1250, 1.36}, {2000, 1.92}};
         static const double high[][2] = {{2500, 0.82}, {3200, 0.95}, {5000, 1.28}, {6400, 1.53}, {32000, 5.57}};
         if (iso <= 0) iso = 500;
-        const double (*t)[2] = iso < 2500 ? low : high;
-        const int n = iso < 2500 ? 4 : 5;
-        double f = iso <= t[0][0] ? t[0][1] : t[n - 1][1];
-        for (int i = 0; i + 1 < n; ++i)
-            if (iso > t[i][0] && iso <= t[i + 1][0])
-                f = t[i][1] * std::pow(t[i + 1][1] / t[i][1], std::log(iso / t[i][0]) / std::log(t[i + 1][0] / t[i][0]));
+        double f = iso < 2500 ? FloorAt(low, iso) : FloorAt(high, iso);
         if (bits >= 14) f *= 0.67;
         return {1.24e-4 * iso, f * f};
+    }
+
+    // The E2-F6 (Sony IMX410), measured 2026-12-05 (SOFTWARE_NOTES "F6 noise model"), same form, 12-bit DN.
+    // Shot noise: 6.0 electrons per 14-bit DN at ISO 400 (24 per 12-bit DN), from consecutive-frame pairs of
+    // six F6 scenes in four frame sizes (5.8 to 6.3), against the E2's 20 per 12-bit DN there. ISO is taken as pure
+    // gain, as measured on the E2; on the F6 only ISO 400 had a scene. Floors: lens-cap clips at every ISO
+    // (the user's F6-noise-tests set, fw 1.0.19, 180 degrees, 12 frames each). The dual gain switches between
+    // 2000 and 2500 as on the E2. The 14-bit readout (C4K) and the 12-bit one (open gate 6064x4040) differ by
+    // about 2x at low ISO, more than the 12-bit step adds, so each depth has its own table. Unknown ISO: ISO
+    // 400's, the lowest shot noise and within 4% of the lowest floor.
+    inline Noise F6Noise(double iso, int bits = 12)
+    {
+        static const double low12[][2] = {{400, 0.622}, {800, 0.723}, {1600, 1.319}, {2000, 1.574}};
+        static const double high12[][2] = {{2500, 0.600}, {3200, 0.671}, {5000, 0.994}, {10000, 1.725}, {20000, 3.095}};
+        static const double low14[][2] = {{400, 0.284}, {800, 0.477}, {1600, 0.834}, {2000, 1.013}};   // lens-cap DN14 / 4
+        static const double high14[][2] = {{2500, 0.374}, {3200, 0.458}, {5000, 0.659}, {10000, 1.204}, {20000, 2.211}};
+        if (iso <= 0) iso = 400;
+        const double f = bits >= 14 ? (iso < 2500 ? FloorAt(low14, iso) : FloorAt(high14, iso))
+                                    : (iso < 2500 ? FloorAt(low12, iso) : FloorAt(high12, iso));
+        return {1.04e-4 * iso, f * f};
+    }
+
+    // The clip's camera picks the model (CameraModel "E2-F6"); anything else, or no model, is the E2's
+    inline Noise CameraNoise(const std::string& model, double iso, int bits = 12)
+    {
+        return model == "E2-F6" ? F6Noise(iso, bits) : E2Noise(iso, bits);
     }
 
     // The "error x noise" quality measure: RMS coding error over RMS noise, both in DN. Frame-wide it

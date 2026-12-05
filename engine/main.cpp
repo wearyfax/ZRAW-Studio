@@ -65,6 +65,7 @@ static const char* const kNullFile = "/dev/null";
 #include "lossy.hpp"
 #include "hevczraw.hpp"
 #include "cineform.hpp"
+#include "dngseq.hpp"
 #include "gyro.hpp"
 #include "delete_original.hpp"
 #ifdef _WIN32   // playback and the GPU encoder and denoise
@@ -106,7 +107,7 @@ static void silence_stdout()
     if (nul >= 0) { fflush(stdout); dup2(nul, 1); close(nul); }
 }
 
-static bool is_true_raw(const ZrawTrack& z) { return z.track_index >= 0 && (z.version == 0x12EA78D2 || z.cineform); }
+static bool is_true_raw(const ZrawTrack& z) { return z.dng || (z.track_index >= 0 && (z.version == 0x12EA78D2 || z.cineform)); }
 
 // The clip's ZRAW track, or else its CineForm RAW track (cineform.hpp); clip_edges: see CineformClip
 static ZrawTrack find_track(const fs::path& clip, TinyMovFile& mov, bool clip_edges = true)
@@ -130,6 +131,7 @@ static ZrawTrack find_track(const fs::path& clip, TinyMovFile& mov, bool clip_ed
 static bool decode_frame(const ZrawTrack& z, const std::vector<uint8_t>& data, ZrawFrame& fr, std::vector<uint16_t>& cfa, std::string& err)
 {
     if (data.size() <= 16) { err = "empty frame"; return false; }
+    if (z.dng) return DecodeDngFrame(*z.dng, data, fr, cfa, err);
     if (z.cineform) return DecodeCineformFrame(*z.cineform, data.data(), data.size() - 16, fr, cfa, err);
     if (!ParseZrawFrame(data.data(), data.size() - 16, fr, err)) return false;
     cfa.resize((size_t)fr.width * fr.height);
@@ -181,6 +183,27 @@ public:
     }
 };
 #endif
+
+// Frame i's bytes plus 16 of zero padding: from the clip's file, or a recorder DNG's own file
+static bool read_at(FrameReader& f, const ZrawTrack& z, int i, std::vector<uint8_t>& data)
+{
+    if (z.dng) return dngseq_detail::ReadWhole(z.dng->files[i], data);
+    return f.read(z.offsets[i], z.sizes[i], data);
+}
+
+// A folder of recorder DNGs as a track: one "sample" per file
+static ZrawTrack dng_track(const fs::path& dir, std::string& err)
+{
+    ZrawTrack z;
+    auto seq = std::make_shared<DngSeq>();
+    if (!OpenDngSequence(dir, *seq, err)) return z;
+    z.offsets.assign(seq->files.size(), 0);
+    z.sizes.assign(seq->files.size(), 0);
+    z.timescale = seq->fps_num ? seq->fps_num : 30000;
+    z.frame_duration = seq->fps_den ? seq->fps_den : 1001;
+    z.dng = seq;
+    return z;
+}
 
 // Small blocking queue between the disk reader and the workers.
 template <class T> class Queue
@@ -342,17 +365,28 @@ static bool convert_hevc_clip(const fs::path& clip, TinyMovFile& mov, const Zraw
 }
 
 // The clip's recorded ISO, 0 when it has none (the E2 records it once per clip)
-static double clip_iso(const fs::path& clip)
+static double clip_iso(const fs::path& clip, const ZrawTrack& z)
 {
+    if (z.dng) return z.dng->shot.iso;
     for (auto& kv : ReadClipMeta(clip))
         if (kv.first == "iso" && atof(kv.second.c_str()) > 0) return atof(kv.second.c_str());
     return 0;
+}
+
+// The clip's camera ("E2", "E2-F6"...), which picks the noise model (lossy::CameraNoise); "E2" when it doesn't say
+static std::string clip_model(const fs::path& clip, const ZrawTrack& z)
+{
+    if (z.dng) return z.dng->shot.model.empty() ? "E2" : z.dng->shot.model;
+    for (auto& kv : ReadClipMeta(clip))
+        if ((kv.first == "CameraModel" || kv.first == "com.apple.quicktime.model") && !kv.second.empty()) return kv.second;
+    return "E2";
 }
 
 // The clip's bit depth from its first frame's header (12, or 14 in the E2's 14-bit mode); 12 if unreadable
 static int clip_bits(const fs::path& clip, const ZrawTrack& z)
 {
     if (z.cineform) return z.cineform->bits;
+    if (z.dng) return z.dng->bits;
     FrameReader f(clip);
     std::vector<uint8_t> data;
     ZrawFrame fr;
@@ -386,7 +420,7 @@ static bool denoise_frame_standalone(const fs::path& clip, const ZrawTrack& z, i
         ts.emplace_back([&, i] {
             FrameReader f(clip);
             std::string err;
-            if (!f.read(z.offsets[win[i]], z.sizes[win[i]], data[i]) || !decode_frame(z, data[i], frs[i], cfas[i], err)) return;
+            if (!read_at(f, z, win[i], data[i]) || !decode_frame(z, data[i], frs[i], cfas[i], err)) return;
             if (frs[i].width != st.W || frs[i].height != st.H) return;
             if (o.rows) remove_rows(o, frs[i], cfas[i].data(), (uint64_t)win[i]);
             ok[i] = 1;
@@ -421,9 +455,11 @@ static bool denoise_frame_standalone(const fs::path& clip, const ZrawTrack& z, i
 static double quality_scale(const fs::path& clip, const ZrawTrack& z, int count, const Options& o,
                             gpu_denoise::Store* st = nullptr, gpu_denoise::Merger* mg = nullptr)
 {
-    const double iso = clip_iso(clip);
-    const std::string iso_text = iso > 0 ? std::to_string((int)iso) : "unknown (using ISO 500's noise, the strictest)";
-    const lossy::Noise nz = lossy::E2Noise(iso, clip_bits(clip, z));
+    const double iso = clip_iso(clip, z);
+    const bool f6 = clip_model(clip, z) == "E2-F6";
+    const std::string iso_text = (f6 ? "F6 noise model, ISO " : "E2 noise model, ISO ") +
+                                 (iso > 0 ? std::to_string((int)iso) : f6 ? "unknown (using ISO 400's noise, the strictest)" : "unknown (using ISO 500's noise, the strictest)");
+    const lossy::Noise nz = lossy::CameraNoise(clip_model(clip, z), iso, clip_bits(clip, z));
     const double var_scale = std::pow(0.25, halvings(o));   // a 2x2 average quarters the noise variance
     const int n = std::min(8, count);
     std::vector<double> s(n, 0);
@@ -452,7 +488,7 @@ static double quality_scale(const fs::path& clip, const ZrawTrack& z, int count,
                 }
                 else
                 {
-                    if (!f.read(z.offsets[k], z.sizes[k], data) || !decode_frame(z, data, fr, cfa, err)) continue;
+                    if (!read_at(f, z, k, data) || !decode_frame(z, data, fr, cfa, err)) continue;
                     if (o.rows) remove_rows(o, fr, cfa.data(), (uint64_t)k);
                 }
                 uint32_t W = fr.width, H = fr.height;
@@ -465,7 +501,7 @@ static double quality_scale(const fs::path& clip, const ZrawTrack& z, int count,
     for (auto& t : ts) t.join();
     double best = 0;
     for (double v : s) if (v > 0 && (best == 0 || v < best)) best = v;
-    if (best > 0) fprintf(stderr, "fixed quality %.2f x noise, ISO %s: scale %.2f from %d %sframes\n", o.quality, iso_text.c_str(), best, n, st ? "denoised " : "");
+    if (best > 0) fprintf(stderr, "fixed quality %.2f x noise, %s: scale %.2f from %d %sframes\n", o.quality, iso_text.c_str(), best, n, st ? "denoised " : "");
     else fprintf(stderr, "fixed quality: no frame could be measured, using %.1f:1 instead\n", o.lossy);
     return best;
 }
@@ -473,17 +509,25 @@ static double quality_scale(const fs::path& clip, const ZrawTrack& z, int count,
 static bool convert_clip(const fs::path& clip, const Options& o)
 {
     // Construct in place, as zraw-parser does: copying a TinyMovFile breaks the later SaveMovFile.
-    TinyMovFileReader mov_reader;
-    auto mov = mov_reader.OpenMovFile(clip.string());
-    auto z = find_track(clip, mov, o.clip_edges);
-    // Both paths end by writing <output>/<stem>/<stem>.mov; if that is the clip itself, it would be truncated
-    const std::string stem = clip.stem().string();
+    // A folder is a recorder DNG sequence (dngseq.hpp); it has no MOV for the audio and timecode sidecar
     std::error_code same_ec;
+    const bool dng_dir = fs::is_directory(clip, same_ec);
+    TinyMovFileReader mov_reader;
+    TinyMovFile mov = dng_dir ? TinyMovFile() : mov_reader.OpenMovFile(clip.string());
+    std::string open_err;
+    auto z = dng_dir ? dng_track(clip, open_err) : find_track(clip, mov, o.clip_edges);
+    if (dng_dir && !z.dng) return skip_clip(clip, o, open_err.c_str());
+    // Both paths end by writing <output>/<stem>/<stem>.mov; if that is the clip itself, it would be truncated.
+    // A DNG folder's output folder must not be the folder itself: its frames carry the same names.
+    const std::string stem = dng_dir ? clip.filename().string() : clip.stem().string();
     if (fs::equivalent(clip, o.out / stem / (stem + ".mov"), same_ec)) return skip_clip(clip, o, "the output would overwrite the clip");
+    if (dng_dir && fs::equivalent(clip, o.out / stem, same_ec)) return skip_clip(clip, o, "the output folder is the DNG folder itself");
+    if (z.dng && z.dng->missing) fprintf(stderr, "%s: %d frame number%s missing from the sequence; the frames are converted in order without them\n",
+                                         stem.c_str(), z.dng->missing, z.dng->missing == 1 ? " is" : "s are");
     if (z.track_index >= 0 && z.version == 0x45A32DEF) return convert_hevc_clip(clip, mov, z, o);
     if (!is_true_raw(z)) return skip_clip(clip, o, "not a ZRAW clip");
 
-    std::string name = clip.stem().string();
+    std::string name = stem;
     fs::path dir = o.out / name;
     std::error_code ec;
     fs::create_directories(dir, ec);
@@ -502,7 +546,9 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     static std::unique_ptr<gpu_denoise::Store> st_cache;
     static std::vector<std::unique_ptr<gpu_denoise::Merger>> mergers_cache;
     const int dn_r = o.dn.radius;
-    const lossy::Noise dn_noise = lossy::E2Noise(clip_iso(clip), clip_bits(clip, z));
+    const std::string dn_model = clip_model(clip, z);
+    const int dn_bits = clip_bits(clip, z);
+    const lossy::Noise dn_noise = lossy::CameraNoise(dn_model, clip_iso(clip, z), dn_bits);
     if (o.denoise && o.dn_device && count > 0)
     {
         uint32_t fw = 0, fh = 0;
@@ -512,7 +558,7 @@ static bool convert_clip(const fs::path& clip, const Options& o)
             std::vector<uint16_t> cfa;
             ZrawFrame fr;
             std::string err;
-            if (f.read(z.offsets[0], z.sizes[0], data) && (z.cineform ? decode_frame(z, data, fr, cfa, err) : ParseZrawFrame(data.data(), data.size() - 16, fr, err))) { fw = fr.width; fh = fr.height; }
+            if (read_at(f, z, 0, data) && (z.cineform || z.dng ? decode_frame(z, data, fr, cfa, err) : ParseZrawFrame(data.data(), data.size() - 16, fr, err))) { fw = fr.width; fh = fr.height; }
         }
         const uint32_t slots = (uint32_t)(o.threads + 4 * dn_r + 8);
         if (!st_cache || &st_cache->g != o.dn_device || st_cache->W != fw || st_cache->H != fh || st_cache->slots != slots)
@@ -536,15 +582,16 @@ static bool convert_clip(const fs::path& clip, const Options& o)
             mergers_cache.clear();
             st_cache.reset();
         }
-        else fprintf(stderr, "denoise: %d frames per merge (temporal %.1f, spatial %.2f), ISO %.0f noise model\n", 2 * dn_r + 1, o.dn.temporal, o.dn.spatial, clip_iso(clip));
+        else fprintf(stderr, "denoise: %d frames per merge (temporal %.1f, spatial %.2f), %s noise model at ISO %.0f%s\n", 2 * dn_r + 1, o.dn.temporal, o.dn.spatial,
+                     dn_model == "E2-F6" ? "F6" : "E2", clip_iso(clip, z), z.cineform || z.dng ? ", or each frame's own ISO where it records one" : "");
     }
 #endif
     const bool dn = st != nullptr;
     const double qscale = o.lossy > 0 && o.quality > 0 ? quality_scale(clip, z, count, o, st, dn ? mergers[0] : nullptr) : 0;
 
     // The camera's start timecode, written into every DNG (frame i gets start + i)
-    const ClipTimecode tc = ReadTimecode(clip);
-    const ClipShot shot = ReadClipShot(clip, z.timescale, z.frame_duration);   // lens, f-number, ISO, shutter, for every DNG
+    const ClipTimecode tc = z.dng ? z.dng->tc : ReadTimecode(clip);
+    const ClipShot shot = z.dng ? z.dng->shot : ReadClipShot(clip, z.timescale, z.frame_duration);   // lens, f-number, ISO, shutter, for every DNG
     if (tc.ok && !o.progress && !o.exact)
     {
         uint8_t b[8];
@@ -556,9 +603,9 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     // the photosites no longer line up, and not in zraw-parser's exact bytes.
     // Frame 0 also gives the frame size, for the Gyroflow project at the end.
     RawTag bad_pixels{51008, 7, 0, {}};
-    uint32_t frame_w = z.cineform ? z.cineform->width : 0, frame_h = z.cineform ? z.cineform->height : 0;
+    uint32_t frame_w = z.cineform ? z.cineform->width : z.dng ? z.dng->width : 0, frame_h = z.cineform ? z.cineform->height : z.dng ? z.dng->height : 0;
     std::vector<uint32_t> defects = z.cineform ? z.cineform->bad_pixels : std::vector<uint32_t>();
-    if (!z.cineform && !z.offsets.empty())
+    if (!z.cineform && !z.dng && !z.offsets.empty())
     {
         FrameReader f(clip);
         std::vector<uint8_t> data;
@@ -572,7 +619,7 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     }
     if (!o.exact && o.scale == DngScale::Full)
     {
-        bad_pixels = BadPixelOpcodes(defects, frame_w, frame_h);
+        bad_pixels = z.dng ? z.dng->bad_pixels : BadPixelOpcodes(defects, frame_w, frame_h);   // a recorder DNG's list as recorded
         if (!o.progress && bad_pixels.count) fprintf(stderr, "bad pixels: %u from the camera's list, marked in every DNG\n", (bad_pixels.count - 32) / 8);
     }
     // For --delete-originals: each frame's output path, the bytes written for it, and the source clip's size before conversion
@@ -609,7 +656,7 @@ static bool convert_clip(const fs::path& clip, const Options& o)
         if (removed && !o.progress) fprintf(stderr, "removed %d frame%s of an earlier conversion\n", removed, removed == 1 ? "" : "s");
     }
     std::vector<uint64_t> written(count, 0);
-    const uint64_t clip_size = fs::file_size(clip, ec);
+    const uint64_t clip_size = dng_dir ? 0 : fs::file_size(clip, ec);
 
     struct Job { int index; std::vector<uint8_t> data; };
     Queue<Job> queue((size_t)o.threads * 2);
@@ -629,7 +676,7 @@ static bool convert_clip(const fs::path& clip, const Options& o)
         {
             Job j{i, {}};
             { std::lock_guard<std::mutex> l(spare_m); if (!spare.empty()) { j.data = std::move(spare.back()); spare.pop_back(); } }
-            if (!f.read(z.offsets[i], z.sizes[i], j.data))
+            if (!read_at(f, z, i, j.data))
             {
                 fprintf(stderr, "frame %d: read failed\n", i);
                 if (dn) { j.data.clear(); queue.push(std::move(j)); continue; }   // its neighbors still wait for it
@@ -656,6 +703,7 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     std::mutex dm, mm;
     std::condition_variable slot_cv, merger_cv;
     std::map<std::pair<int, int>, std::pair<int, int>> pair_off;   // (earlier, later) frame -> later's offset against earlier
+    double dn_iso_lo = 1e9, dn_iso_hi = 0;                         // the frames' own ISOs denoise used (under dm)
     auto denoise_worker = [&](auto& write_frame) {
         std::vector<uint16_t> out;
         auto process = [&](int k) {
@@ -713,7 +761,10 @@ static bool convert_clip(const fs::path& clip, const Options& o)
                 }
                 out.resize(ref->cfa.size());
                 const double black = (ref->fr.black[0] + ref->fr.black[1] + ref->fr.black[2] + ref->fr.black[3]) / 4.0;
-                const bool merged = mg->Run(slots, offs, refpos, black, dn_noise.a, dn_noise.floor2, ref->fr.bits(), o.dn, out.data());
+                // Auto ISO: the frame's own ISO when it records one (CineForm RAW, recorder DNGs), else the clip's
+                const lossy::Noise nz = ref->fr.iso > 0 ? lossy::CameraNoise(dn_model, ref->fr.iso, dn_bits) : dn_noise;
+                if (ref->fr.iso > 0) { std::lock_guard<std::mutex> l(dm); dn_iso_lo = std::min(dn_iso_lo, ref->fr.iso); dn_iso_hi = std::max(dn_iso_hi, ref->fr.iso); }
+                const bool merged = mg->Run(slots, offs, refpos, black, nz.a, nz.floor2, ref->fr.bits(), o.dn, out.data());
                 { std::lock_guard<std::mutex> l(mm); free_mergers.push_back(mg); }
                 merger_cv.notify_one();
                 if (merged) ok = write_frame(k, ref->fr, out, err); else err = "denoise failed on the GPU";
@@ -814,10 +865,12 @@ static bool convert_clip(const fs::path& clip, const Options& o)
                     return true;
                 }
                 const std::string path = dngs[index].string();
-                if (o.lossy > 0) return write_lossy(o.no_write ? kNullFile : path, fr, img, o, z, rate, err, &written[index], gpu, qscale, &tc, &shot, index, &bad_pixels);
+                ClipShot fshot = shot;   // Auto ISO: each DNG keeps its own frame's ISO
+                if (fr.iso > 0) fshot.iso = (uint32_t)std::lround(fr.iso);
+                if (o.lossy > 0) return write_lossy(o.no_write ? kNullFile : path, fr, img, o, z, rate, err, &written[index], gpu, qscale, &tc, &fshot, index, &bad_pixels);
                 DngColor color;
                 const bool own = FrameDngColor(fr, o.color, color);
-                const FrameStamp stamp{&tc, (uint32_t)index, z.timescale, z.frame_duration, &shot, &bad_pixels};
+                const FrameStamp stamp{&tc, (uint32_t)index, z.timescale, z.frame_duration, &fshot, &bad_pixels};
                 return WriteDng(path, fr, img, o.storage, o.scale, err, &written[index], own ? &color : nullptr, o.exact, &stamp);
             };
 #ifdef _WIN32
@@ -849,35 +902,41 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     }
     reader.join();
     for (auto& w : workers) w.join();
+    if (dn_iso_hi > 0 && !o.progress) fprintf(stderr, "\ndenoise followed each frame's ISO: %.0f to %.0f\n", dn_iso_lo, dn_iso_hi);
     double secs = since(t0);
     if (o.progress) fprintf(stderr, "@progress\t%d\t%d\t%.1f\n", done.load(), count, done / secs);
     else fprintf(stderr, "\r  %d/%d frames in %.1f s (%.1f fps)%s\n", done.load(), count, secs, done / secs, failed ? "  SOME FRAMES FAILED" : "");
 
     // Audio + timecode sidecar: the source MOV minus its ZRAW video track, as zraw-parser does
-    std::vector<TinyMovTrack> keep;
-    for (auto& t : mov.Tracks())
-    {
-        auto& descs = t.Media().Info().DescriptionTable().VideoDescriptionTable();
-        bool is_zraw = t.Media().Type() == TinyMovTrackMedia::Type_t::Video && descs.size() == 1 &&
-                       (descs[0].DataFormat() == MKTAG('z', 'r', 'a', 'w') || descs[0].DataFormat() == MKTAG('C', 'F', 'H', 'D'));
-        // Other tracks TinyMovFile doesn't know, like the gyro's metadata track, come out unreadable; the gyro goes in the .gcsv below
-        if (!is_zraw && t.Media().Type() != TinyMovTrackMedia::Type_t::Unknown) keep.push_back(t);
-    }
-    mov.Tracks() = keep;
-    TinyMovFileWriter writer;
     const fs::path sidecar = dir / (name + ".mov");
-    writer.SaveMovFile(mov, sidecar.string());
+    if (!dng_dir)
+    {
+        std::vector<TinyMovTrack> keep;
+        for (auto& t : mov.Tracks())
+        {
+            auto& descs = t.Media().Info().DescriptionTable().VideoDescriptionTable();
+            bool is_zraw = t.Media().Type() == TinyMovTrackMedia::Type_t::Video && descs.size() == 1 &&
+                           (descs[0].DataFormat() == MKTAG('z', 'r', 'a', 'w') || descs[0].DataFormat() == MKTAG('C', 'F', 'H', 'D'));
+            // Other tracks TinyMovFile doesn't know, like the gyro's metadata track, come out unreadable; the gyro goes in the .gcsv below
+            if (!is_zraw && t.Media().Type() != TinyMovTrackMedia::Type_t::Unknown) keep.push_back(t);
+        }
+        mov.Tracks() = keep;
+        TinyMovFileWriter writer;
+        writer.SaveMovFile(mov, sidecar.string());
+    }
     GyroLog gyro;
     const fs::path gcsv = dir / (name + ".gcsv");
+    // A DNG sequence's gyro is the recorder's <name>.gcsv beside its frames, which ReadGyroSidecar finds for <name>.mov there
+    const fs::path gyro_source = z.dng ? clip / (z.dng->name + ".mov") : clip;
     // With the gyro, a Gyroflow project named after the first frame, so Gyroflow's plugin in Resolve can
     // stabilize the DNG sequence (gyro.hpp). Not with zraw-parser's track_<t>_<n>.dng names.
-    if (write_gyro(clip, gcsv, count < (int)z.sizes.size() ? count * 1e6 * z.frame_duration / z.timescale : INFINITY, o, gyro) &&
+    if (write_gyro(gyro_source, gcsv, count < (int)z.sizes.size() ? count * 1e6 * z.frame_duration / z.timescale : INFINITY, o, gyro) &&
         !o.exact && count > 0 && frame_w && z.frame_duration)
     {
         uint32_t w = frame_w, h = frame_h;
         for (int i = 0; i < halvings(o); ++i) { w = (w & ~3u) / 2; h = (h & ~3u) / 2; }   // as DownscaleRawTwice
-        std::string model = "E2", crop, lens_name;   // the camera model, for matching the user's lens profiles
-        for (auto& kv : ReadClipMeta(clip))
+        std::string model = z.dng && !shot.model.empty() ? shot.model : "E2", crop, lens_name;   // the camera model, for matching the user's lens profiles
+        if (!z.dng) for (auto& kv : ReadClipMeta(clip))
         {
             if ((kv.first == "CameraModel" || kv.first == "com.apple.quicktime.model") && !kv.second.empty()) model = kv.second;
             if (kv.first == "com.zcam.cineform.crop") crop = kv.second;
@@ -894,7 +953,8 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     if (o.delete_originals)
     {
         std::string msg;
-        if (failed || done != (int)z.sizes.size() || o.max_frames || o.no_write)
+        if (dng_dir) fprintf(stderr, "  kept original: DNG folders are never deleted\n");
+        else if (failed || done != (int)z.sizes.size() || o.max_frames || o.no_write)
             fprintf(stderr, "  kept original: conversion incomplete\n");
         else
         {
@@ -1022,7 +1082,7 @@ static int cmd_convert(int argc, char** argv)
             const fs::path& p = it->path();
             const std::string ext = p.extension().string();
             if (it->is_directory(ec)) { if (p.filename().string()[0] != '.') dirs.push_back(p); }
-            else if (!_stricmp(ext.c_str(), ".dng")) return;
+            else if (!_stricmp(ext.c_str(), ".dng")) { if (IsRecorderDng(p)) clips.push_back(dir); return; }   // a recorder clip, or converted output
             else if (!_stricmp(ext.c_str(), ".mov") || !_stricmp(ext.c_str(), ".zraw")) files.push_back(p);
         }
         std::sort(files.begin(), files.end());
@@ -1032,8 +1092,10 @@ static int cmd_convert(int argc, char** argv)
     };
     for (auto& in : inputs)
         if (fs::is_directory(in)) collect(in);
+        else if (!_stricmp(in.extension().string().c_str(), ".dng") && IsRecorderDng(in)) clips.push_back(in.parent_path());   // one frame stands for its clip
         else clips.push_back(in);
     std::sort(clips.begin(), clips.end());
+    clips.erase(std::unique(clips.begin(), clips.end()), clips.end());
 
     if (o.delete_permanently && !o.delete_originals) { fprintf(stderr, "--permanent requires --delete-originals\n"); return 2; }
     if (o.delete_originals)
@@ -1227,11 +1289,16 @@ static int cmd_qstudy(int argc, char** argv)
     std::vector<Job> jobs;
     std::vector<MovZraw> movs(clips.size());
     std::vector<double> isos(clips.size(), 0);
+    std::vector<std::string> models(clips.size(), "E2");
     for (size_t c = 0; c < clips.size(); ++c)
     {
         std::string err;
         if (!ParseZrawMov(clips[c], movs[c], err) || movs[c].version != 0x12EA78D2) { fprintf(stderr, "skip %s\n", clips[c].filename().string().c_str()); continue; }
-        for (auto& kv : ReadClipMeta(clips[c])) if (kv.first == "iso") isos[c] = atof(kv.second.c_str());
+        for (auto& kv : ReadClipMeta(clips[c]))
+        {
+            if (kv.first == "iso") isos[c] = atof(kv.second.c_str());
+            if ((kv.first == "CameraModel" || kv.first == "com.apple.quicktime.model") && !kv.second.empty()) models[c] = kv.second;
+        }
         const int count = (int)movs[c].offsets.size(), n = std::min(8, count);
         for (int i = 0; i < n; ++i) jobs.push_back({c, (int)((2 * i + 1) * (int64_t)count / (2 * n))});
     }
@@ -1256,7 +1323,7 @@ static int cmd_qstudy(int argc, char** argv)
                 DecodeZrawFrame(fr, cfa.data());
                 lossy::Transform(cfa.data(), (int)fr.width, (int)fr.height, fr.bits(), co);
                 const double black = lossy::Black12(fr);
-                lossy::NoiseWeights(co, lossy::E2Noise(isos[job.clip], fr.bits()), black, 1.0, nm);
+                lossy::NoiseWeights(co, lossy::CameraNoise(models[job.clip], isos[job.clip], fr.bits()), black, 1.0, nm);
                 std::string shares;
                 for (int b = 0; b < lossy::kBands; ++b) shares += "," + std::to_string(nm.band_n[b] / (double)nm.w.size()).substr(0, 7);
                 char line[512];

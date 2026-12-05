@@ -4,6 +4,7 @@
 #include "player.hpp"
 #include "hevc_frame.hpp"
 #include "cineform.hpp"
+#include "dngseq.hpp"
 
 static thread_local std::string g_error;
 
@@ -52,11 +53,32 @@ static bool decode_cineform(const wchar_t* path, const MovZraw& m, const Cinefor
     return DecodeCineformFrame(c, data.data(), data.size(), f, cfa, err);
 }
 
+// A folder of recorder DNGs (dngseq.hpp), or one of its frames
+static bool open_dng(const wchar_t* path, DngSeq& seq)
+{
+    std::filesystem::path p(path);
+    std::error_code ec;
+    std::string err;
+    if (!std::filesystem::is_directory(p, ec))
+    {
+        if (_wcsicmp(p.extension().c_str(), L".dng") || !IsRecorderDng(p)) return false;
+        p = p.parent_path();
+    }
+    return OpenDngSequence(p, seq, err);
+}
+
 ZRAWCORE_API int zr_clip_info_get(const wchar_t* path, zr_clip_info* out)
 try
 {
     if (!path || !out) return fail("null argument");
     std::string err;
+    DngSeq seq;
+    if (open_dng(path, seq))
+    {
+        *out = {(int32_t)seq.files.size(), seq.fps_den ? (double)seq.fps_num / seq.fps_den : 29.97, (int32_t)seq.width, (int32_t)seq.height, seq.bits};
+        return 0;
+    }
+    if (std::filesystem::is_directory(path)) return fail("no Z CAM recorder DNGs in this folder");
     if (is_hevc(path))
     {
         HevcZraw z;
@@ -83,6 +105,8 @@ try
 {
     if (!path || !out) return fail("null argument");
     if (is_hevc(path)) { *out = 10; return 0; }
+    DngSeq seq;
+    if (open_dng(path, seq)) { *out = seq.bits; return 0; }
     MovZraw m;
     CineformClip cf;
     if (open_cineform(path, m, cf)) { *out = cf.bits; return 0; }   // the recorder writes no padded depths
@@ -118,7 +142,14 @@ try
     ZrawFrame f;
     MovZraw m;
     CineformClip cf;
-    if (open_cineform(path, m, cf))
+    DngSeq seq;
+    if (open_dng(path, seq))
+    {
+        if (frame < 0 || frame >= (int)seq.files.size()) return fail("frame out of range");
+        if (rgb_size < (int64_t)(seq.width / 2) * (seq.height / 2) * 3) return fail("buffer too small");
+        if (!dngseq_detail::ReadWhole(seq.files[frame], data) || !DecodeDngFrame(seq, data, f, cfa, err)) return fail(err.empty() ? "read failed" : err);
+    }
+    else if (open_cineform(path, m, cf))
     {
         if (rgb_size < (int64_t)(cf.width / 2) * (cf.height / 2) * 3) return fail("buffer too small");
         if (!decode_cineform(path, m, cf, frame, f, cfa, err)) return fail(err);

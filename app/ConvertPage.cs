@@ -502,8 +502,9 @@ public class ConvertPage : UserControl
     }
 
     // Adds the ZRAW clips among the files and folders given, subfolders included: true RAW (to DNG)
-    // and HEVC (to an H.265 .mov). The Tagger tab lists every clip. Hidden and system folders are
-    // left out, and so are DNG folders (their .mov is the engine's audio sidecar, not a clip).
+    // and HEVC (to an H.265 .mov), plus folders of in-camera CinemaDNG (one clip each; a dropped frame
+    // stands for its folder). The Tagger tab lists every clip. Hidden and system folders are left out, and
+    // so are other DNG folders (converted output: their .mov is the engine's audio sidecar, not a clip).
     public void Add(IEnumerable<string> paths)
     {
         if (proc != null) { Write(L.T("Wait for the current conversion to finish before adding clips.")); return; }
@@ -514,7 +515,7 @@ public class ConvertPage : UserControl
             var files = new List<string>();
             foreach (var p in input)
                 if (Directory.Exists(p)) Collect(p, files);
-                else if (File.Exists(p)) files.Add(p);
+                else if (File.Exists(p)) files.Add(p.EndsWith(".dng", StringComparison.OrdinalIgnoreCase) && MovInfo.IsRecorderDng(Path.GetDirectoryName(p)) ? Path.GetDirectoryName(p) : p);
             var infos = files.AsParallel().AsOrdered().Select(f =>
             {
                 MovInfo i;
@@ -530,7 +531,7 @@ public class ConvertPage : UserControl
     {
         string[] files, dirs;
         try { files = Directory.GetFiles(dir); dirs = Directory.GetDirectories(dir); } catch { return; }
-        if (files.Any(f => f.EndsWith(".dng", StringComparison.OrdinalIgnoreCase))) return;
+        if (files.Any(f => f.EndsWith(".dng", StringComparison.OrdinalIgnoreCase))) { if (MovInfo.IsRecorderDng(dir)) into.Add(dir); return; }
         into.AddRange(files.Where(f => f.EndsWith(".mov", StringComparison.OrdinalIgnoreCase) || f.EndsWith(".zraw", StringComparison.OrdinalIgnoreCase)).OrderBy(f => f, StringComparer.OrdinalIgnoreCase));
         foreach (var d in dirs.OrderBy(d => d, StringComparer.OrdinalIgnoreCase))
         {
@@ -545,6 +546,7 @@ public class ConvertPage : UserControl
     {
         if (i.Hevc) return L.T("ZRAW H.265 10-bit");
         if (i.Cineform) return i.Bits > 0 ? L.F("CineForm RAW {0}-bit", i.Bits) : "CineForm RAW";
+        if (i.Dng) return i.Bits > 0 ? L.F("CinemaDNG {0}-bit", i.Bits) : "CinemaDNG";
         return i.Bits > 0 ? L.F("ZRAW Bayer {0}-bit", i.Bits) : "ZRAW Bayer";
     }
 
@@ -576,14 +578,21 @@ public class ConvertPage : UserControl
             add("Frame rate", L.F("{0} fps", fps) + (shot != null && shot != fps ? ", " + L.F("shot at {0} fps", shot) : ""));
         string kelvin = get("whiteBalanceKelvin"), tint = get("whiteBalanceTint");
         add("White balance", kelvin != null ? kelvin + (tint != null ? ", " + L.F("tint {0}", tint) : "") : null);
-        add("Camera LUT", get("lut"));
+        string lut = get("lut");
+        add("Camera LUT", lut == "unknown" ? null : lut);   // the DNG recorder's word when it didn't get the clip's settings
+        // Recorder DNG folders (MovInfo.ReadDng): linear or the noise-matched curve with its step (k, in sensor
+        // noise), and the data's depth against the stored codes' (14-bit data coded to 12 bits)
+        string curve = get("dngCurve"), curveK = get("curve_k"), dataBits = get("dngDataBits"), storedBits = get("dngStoredBits");
+        add("Encoding", curve == null ? null : curve == "linear" ? L.T("Linear") : curveK != null ? L.F("Noise-matched curve, k {0}", curveK) : L.T("Noise-matched curve"));
+        if (dataBits != null)
+            add("Bit depth", storedBits != null && storedBits != dataBits ? L.F("{0}-bit, stored as {1}-bit codes", dataBits, storedBits) : L.F("{0}-bit", dataBits));
         return lines.Count > 0 ? path + "\n\n" + string.Join("\n", lines) : path;
     }
 
     void AddClips(List<string> files, List<MovInfo> infos)
     {
         var known = new HashSet<string>(clips.Select(c => c.Path), StringComparer.OrdinalIgnoreCase);
-        int added = 0, other = 0, unknown = 0, hevc = 0, cineform = 0;
+        int added = 0, other = 0, unknown = 0, hevc = 0, cineform = 0, dng = 0;
         for (int i = 0; i < files.Count; i++)
         {
             if (infos[i].Hevc && !infos[i].Convertible) { unknown++; continue; }
@@ -595,6 +604,7 @@ public class ConvertPage : UserControl
             c.Row = grid.Rows[grid.Rows.Add(Path.GetFileName(c.Path), Kind(info), info.Frames.ToString(), length, L.T("Ready"), "")];
             if (info.Hevc) hevc++;
             if (info.Cineform) cineform++;
+            if (info.Dng) dng++;
             string card = ShotInfo(c.Path, info);   // on every cell, so it shows wherever the row is hovered
             foreach (DataGridViewCell cell in c.Row.Cells) cell.ToolTipText = card;
             c.Row.Tag = c.T;
@@ -607,11 +617,12 @@ public class ConvertPage : UserControl
         if (unknown > 0) Write(L.F("Left out {0} HEVC ZRAW {0:clip|clips} of a variant this version does not recognize.", unknown));
         if (added == 0) { if (other + unknown == 0) Write(L.T("No new ZRAW clips found.")); Summary(); return; }
         if (output.Text.Trim().Length == 0) output.Text = Path.Combine(Path.GetPathRoot(clips[clips.Count - added].Path), "zraw-decoded");   // default: a zraw-decoded folder at the root of the clips' drive
-        int zraw = added - cineform;
+        int zraw = added - cineform - dng;
         if (zraw > 0)
             Write(hevc > 0 ? L.F("Added {0} ZRAW {0:clip|clips}: {1} RAW (converted to DNG) and {2} HEVC (copied to an H.265 .mov).", zraw, zraw - hevc, hevc)
                            : L.F("Added {0} ZRAW {0:clip|clips}.", zraw));
         if (cineform > 0) Write(L.F("Added {0} CineForm RAW {0:clip|clips} (converted to DNG).", cineform));
+        if (dng > 0) Write(L.F("Added {0} in-camera CinemaDNG {0:clip|clips}.", dng));
         Summary();
     }
 
@@ -653,15 +664,17 @@ public class ConvertPage : UserControl
         try { engine = Embedded.Engine(); } catch (Exception ex) { Write(L.F("ERROR: {0}", ex.Message)); return; }
 
         // The engine ends each clip with <output>\<clip name>\<clip name>.mov; that must not be the clip itself
+        // A DNG folder's output folder must not be the folder itself: its frames carry the same names
         var self = todo.Where(c =>
         {
-            string name = Path.GetFileNameWithoutExtension(c.Path);
-            return string.Equals(Path.GetFullPath(Path.Combine(outDir, name, name + ".mov")), Path.GetFullPath(c.Path), StringComparison.OrdinalIgnoreCase);
+            string name = ClipName(c), mine = c.Info.Dng ? Path.Combine(outDir, name) : Path.Combine(outDir, name, name + ".mov");
+            return string.Equals(Path.GetFullPath(mine).TrimEnd('\\'), Path.GetFullPath(c.Path).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase);
         }).ToList();
         foreach (var c in self)
         {
             Set(c, L.F("Skipped: {0}", L.T("the output would overwrite the clip")), Z.Dim, "");
-            Write(L.F("Skipping {0}: converting it into {1} would overwrite the clip with its own audio file. Choose another output folder.", Path.GetFileName(c.Path), outDir));
+            Write(c.Info.Dng ? L.F("Skipping {0}: its output folder in {1} would be the DNG folder itself. Choose another output folder.", Path.GetFileName(c.Path), outDir)
+                             : L.F("Skipping {0}: converting it into {1} would overwrite the clip with its own audio file. Choose another output folder.", Path.GetFileName(c.Path), outDir));
         }
         todo = todo.Except(self).ToList();
         if (todo.Count == 0) return;
@@ -669,7 +682,7 @@ public class ConvertPage : UserControl
         // Never replace an earlier conversion without asking: the engine overwrites <output>\<clip name>\
         var existing = todo.Where(c =>
         {
-            string name = Path.GetFileNameWithoutExtension(c.Path), d = Path.Combine(outDir, name);
+            string name = ClipName(c), d = Path.Combine(outDir, name);
             return Directory.Exists(d) && (File.Exists(Path.Combine(d, name + ".mov")) || Directory.EnumerateFiles(d, "*.dng").Any());
         }).ToList();
         // "Skip already converted" skips only complete conversions: every frame plus the .mov the engine writes
@@ -678,8 +691,8 @@ public class ConvertPage : UserControl
         {
             var complete = existing.Where(c =>
             {
-                string name = Path.GetFileNameWithoutExtension(c.Path), d = Path.Combine(outDir, name);
-                return File.Exists(Path.Combine(d, name + ".mov")) && (c.Info.Hevc || Directory.EnumerateFiles(d, "*.dng").Count() >= c.Info.Frames);
+                string name = ClipName(c), d = Path.Combine(outDir, name);   // DNG folders get no .mov (no audio)
+                return (c.Info.Dng || File.Exists(Path.Combine(d, name + ".mov"))) && (c.Info.Hevc || Directory.EnumerateFiles(d, "*.dng").Count() >= c.Info.Frames);
             }).ToList();
             foreach (var c in complete) Set(c, L.T("Skipped: already converted"), Z.Dim, "");
             if (complete.Count > 0) Write(L.F("Skipping {0} {0:clip|clips} already converted into {1}.", complete.Count, outDir));
@@ -691,7 +704,7 @@ public class ConvertPage : UserControl
         {
             var answer = MessageBox.Show(this,
                 L.F("{0} of these clips {0:was|were} already converted into {1}:\n\n{2}\n\nYes: overwrite them.\nNo: skip those clips and convert the rest.\nCancel: do nothing.",
-                    existing.Count, outDir, string.Join("\n", existing.Take(8).Select(c => Path.GetFileNameWithoutExtension(c.Path))) + (existing.Count > 8 ? "\n..." : "")),
+                    existing.Count, outDir, string.Join("\n", existing.Take(8).Select(c => ClipName(c))) + (existing.Count > 8 ? "\n..." : "")),
                 L.T("ZRAW Studio: existing conversions"), MessageBoxButtons.YesNoCancel, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
             if (answer == DialogResult.Cancel) return;
             if (answer == DialogResult.No)
@@ -809,6 +822,9 @@ public class ConvertPage : UserControl
         }
         catch (Exception ex) { Write(L.F("ERROR: could not start the engine: {0}", ex.Message)); proc = null; Finish(); }
     }
+
+    // The name the engine gives the clip's output folder: the file name without its extension, or a DNG folder's whole name
+    static string ClipName(Clip c) { return c.Info.Dng ? Path.GetFileName(c.Path.TrimEnd('\\')) : Path.GetFileNameWithoutExtension(c.Path); }
 
     Clip Find(string path) { return clips.FirstOrDefault(c => c.Path.Equals(path, StringComparison.OrdinalIgnoreCase)); }
 

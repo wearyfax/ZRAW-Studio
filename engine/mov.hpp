@@ -8,6 +8,7 @@
 #include <TinyMovFileLibrary.hpp>
 
 struct CineformClip;
+struct DngSeq;
 
 struct ZrawTrack
 {
@@ -17,6 +18,7 @@ struct ZrawTrack
     std::vector<uint64_t> offsets, sizes;
     uint32_t timescale = 0, frame_duration = 0;   // fps = timescale / frame_duration (30000/1001 on the E2)
     std::shared_ptr<const CineformClip> cineform;   // set for a CineForm RAW clip instead (cineform.hpp)
+    std::shared_ptr<const DngSeq> dng;               // or for a folder of recorder DNGs (dngseq.hpp): frame i is file i
 
     double fps() const { return frame_duration ? (double)timescale / frame_duration : 0; }
 };

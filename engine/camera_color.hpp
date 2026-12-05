@@ -297,10 +297,17 @@ inline bool CameraDngColor(const ZrawFrame& f, DngColor& out, const camera_color
 // The DNG color tags for one frame. False for Fixed, or when the frame has no usable 'ccm ' block
 // (the caller then writes zraw-parser's fixed matrices). A CineForm RAW frame without the ISP's matrix
 // gets ZRAW Studio's own for Camera. Ours on another sensor than the E2's (f.other_sensor) is Camera,
-// since our matrices were measured on an E2.
+// since our matrices were measured on an E2. A recorder DNG keeps its own matrices for every source
+// but Fixed: the recorder computed them for the shot (ours on the E2, the ISP's on the F6).
 inline bool FrameDngColor(const ZrawFrame& f, ColorSource source, DngColor& out)
 {
     using namespace camera_color_detail;
+    if (f.has_file_color && source != ColorSource::Fixed)
+    {
+        memcpy(out.color_matrix, f.file_color, sizeof out.color_matrix);
+        memcpy(out.forward_matrix, f.file_color + 9, sizeof out.forward_matrix);
+        return true;
+    }
     if (source == ColorSource::Ours && f.other_sensor) source = ColorSource::Camera;
     switch (source)
     {
@@ -318,6 +325,18 @@ inline bool PreviewSourceMatrix(const ZrawFrame& f, ColorSource source, double o
     using namespace camera_color_detail;
     M3 ccm;
     int now;
+    if (f.has_file_color && source != ColorSource::Fixed)   // as FrameDngColor: the file's ForwardMatrix1 is
+    {                                                       // Bradford(D65 -> D50) * Rec.709-to-XYZ * the CCM
+        double d65[3], d50[3];
+        white(0.31271, 0.32902, d65);
+        white(0.34567, 0.35850, d50);
+        M3 fm, back;
+        for (int k = 0; k < 9; ++k) fm[k] = f.file_color[9 + k];
+        if (!inv(mul(adapt(d65, d50), kRec709ToXYZ), back)) return false;
+        ccm = mul(back, fm);
+        for (int k = 0; k < 9; ++k) out[k] = ccm[k];
+        return true;
+    }
     if (source == ColorSource::Ours && f.other_sensor) source = ColorSource::Camera;   // as FrameDngColor
     bool ok = source == ColorSource::Ours ? FrameMatrix(f, ccm, now, nullptr, true)
             : source == ColorSource::Camera ? FrameMatrix(f, ccm, now) || (f.kelvin > 0 && FrameMatrix(f, ccm, now, nullptr, true))

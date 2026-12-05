@@ -29,6 +29,10 @@ struct ZrawFrame
     float isp_matrix[9] = {};           // CineForm RAW: the color matrix the ISP was applying for the frame (COLM), when the sample has one
     bool has_isp_matrix = false;
     bool other_sensor = false;          // CineForm RAW from another body than the E2 (its Model pair): ZRAW Studio's matrices don't apply
+    double file_color[18] = {};         // a recorder DNG (dngseq.hpp): its ColorMatrix1, then ForwardMatrix1
+    bool has_file_color = false;
+    double iso = 0;                     // CineForm RAW (ISOExact) and recorder DNGs (Exif ISO): this frame's own ISO, which
+                                        // follows Auto ISO; 0 when the frame doesn't say (ZRAW records it once per clip)
 
     int bits() const { return 8 + 2 * (int)bitdepth_code; }
 };

@@ -292,6 +292,7 @@ inline bool DecodeCineformFrame(const CineformClip& clip, const uint8_t* p, size
     if (fr.kelvin <= 0) fr.kelvin = clip.kelvin;
     const std::string model = s.pair("Model");   // "E2", "E2-F6"...; none on the first test clips, all E2
     fr.other_sensor = !model.empty() && model != "E2";
+    fr.iso = num(s.pair("ISOExact"));   // the AE's gain as this frame was exposed
     if (s.has_colm)
     {
         fr.has_isp_matrix = true;

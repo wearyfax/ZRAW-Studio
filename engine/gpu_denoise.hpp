@@ -1,5 +1,5 @@
 // Temporal raw denoise on the GPU: the HDR+ merge (Hasinoff et al. 2016) on the four Bayer planes,
-// in a variance-stabilized domain built from the measured E2 noise model.
+/// in a variance-stabilized domain built from the camera's measured noise model (lossy::CameraNoise: E2 or F6).
 //
 // Each decoded frame is uploaded once into a slot of a Store on the GPU. A merge reads the reference
 // frame and its neighbors from their slots. Per 16x16 tile (stride 8, raised-cosine window) and
@@ -277,7 +277,7 @@ void compose_main(uint3 id : SV_DispatchThreadID)
         bool ok() const { return ok_; }
 
         // slots[i] and offs[i] (dy, dx in plane pixels) describe each window frame; ref is the reference's index.
-        // black is in the frame's own units; a and f2 are the noise model in 12-bit DN (lossy::E2Noise),
+        // black is in the frame's own units; a and f2 are the noise model in 12-bit DN (lossy::CameraNoise),
         // rescaled here to the frame's `bits`. The stabilizing transform gives exactly the same result on
         // the 4x finer 14-bit scale, so 14-bit footage keeps its two extra bits.
         bool Run(const std::vector<uint32_t>& slots, const std::vector<std::pair<int, int>>& offs, int ref, double black, double a, double f2,

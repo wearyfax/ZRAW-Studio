@@ -699,6 +699,18 @@ static class ZrawCore
         return zr_clip_data_bits(path, out bits) == 0 ? bits : 0;
     }
 
+    // Frame count, frame rate and bit depth as zrawcore reads the clip; false when it can't
+    public static bool ClipInfo(string path, out int frames, out double fps, out int bits)
+    {
+        Load();
+        Info info;
+        bool ok = zr_clip_info_get(path, out info) == 0;
+        frames = info.Frames;
+        fps = info.Fps;
+        bits = info.Bits;
+        return ok;
+    }
+
     // One frame at half resolution in the preview look chosen on the Player tab (camera white balance,
     // that color matrix and exposure, sRGB)
     public static Bitmap Render(string path, int frame)
@@ -766,7 +778,8 @@ class MovInfo
     public bool Cineform;         // CineForm RAW from the E2's DSP recorder: a CFHD track whose first sample holds Bayer data
     public bool TrueRaw { get { return Codec == "zraw" && ZrawVersion == 0x12EA78D2; } }
     public bool Hevc { get { return Codec == "zraw" && ZrawVersion == 0x45A32DEF; } }
-    public bool Raw { get { return TrueRaw || Cineform; } }   // converted to DNG, previewed through zrawcore
+    public bool Dng;              // a folder of CinemaDNG frames from the in-camera recorder (dsp_dng), read as one clip
+    public bool Raw { get { return TrueRaw || Cineform || Dng; } }   // converted to DNG, previewed through zrawcore
     public bool Convertible { get { return Raw || Hevc && Scheme == 1; } }
     long firstSample;             // file offset of the video track's first sample
 
@@ -774,6 +787,7 @@ class MovInfo
 
     public static MovInfo Read(string path)
     {
+        if (Directory.Exists(path)) return ReadDng(path);
         var info = new MovInfo();
         byte[] moov = null;
         using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096))
@@ -818,6 +832,116 @@ class MovInfo
         }
         return info;
     }
+
+    // A folder of the in-camera recorder's CinemaDNG: frame count, rate and depth from zrawcore, and the
+    // camera and ISO from the first frame's tags for the hover card. Not convertible when the folder has none.
+    static MovInfo ReadDng(string dir)
+    {
+        var info = new MovInfo();
+        Dictionary<int, string> tags;
+        int frames, bits;
+        double fps;
+        if (!IsRecorderDng(dir, out tags) || !ZrawCore.ClipInfo(dir, out frames, out fps, out bits)) return info;
+        info.Dng = true;
+        info.Frames = frames;
+        info.Fps = fps;
+        info.Meta["CameraMaker"] = "Z CAM";
+        string model, iso;
+        if (tags.TryGetValue(50708, out model) && model.StartsWith("Z CAM ", StringComparison.Ordinal)) model = model.Substring(6);
+        if (!string.IsNullOrEmpty(model)) info.Meta["CameraModel"] = model;
+        if (tags.TryGetValue(34855, out iso)) info.Meta["iso"] = iso;
+        if (fps > 0) info.Meta["projectFps"] = fps.ToString("0.###", CultureInfo.InvariantCulture);
+        // ImageDescription, "key=value; ..." (dsp_dng.c): the look the camera was set to (lut, gamma, wdr and
+        // camera-ui's clip keys), and since 2026-12-04 how the data is stored: bits_in (the sensor's depth),
+        // bits_stored, curve (linear or noise-matched) and the curve's curve_k, curve_codes, curve_fit, curve_black
+        string desc;
+        if (tags.TryGetValue(270, out desc))
+            foreach (var kv in desc.Split(';'))
+            {
+                int eq = kv.IndexOf('=');
+                if (eq > 0) info.Meta[kv.Substring(0, eq).Trim()] = kv.Substring(eq + 1).Trim();
+            }
+        // For the hover card (ConvertPage.ShotInfo), the recorder's fields first; frames from before them say it
+        // through the tags: a LinearizationTable is the noise-matched curve, WhiteLevel gives the data's depth
+        // and BitsPerSample the stored one
+        string curve, bitsIn, bitsStored, stored, white;
+        info.Meta["dngCurve"] = info.Meta.TryGetValue("curve", out curve) ? (curve == "linear" ? "linear" : "noise") : tags.ContainsKey(50712) ? "noise" : "linear";
+        long top = tags.TryGetValue(50717, out white) ? long.Parse(white, CultureInfo.InvariantCulture) : 0;
+        if (info.Meta.TryGetValue("bits_in", out bitsIn)) info.Meta["dngDataBits"] = bitsIn;
+        else if (top > 0) info.Meta["dngDataBits"] = (top <= 4095 ? 12 : top <= 16383 ? 14 : 16).ToString(CultureInfo.InvariantCulture);
+        if (info.Meta.TryGetValue("bits_stored", out bitsStored)) info.Meta["dngStoredBits"] = bitsStored;
+        else if (tags.TryGetValue(258, out stored)) info.Meta["dngStoredBits"] = stored;
+        return info;
+    }
+
+    // True when the folder's first DNG comes from the in-camera recorder (its Software tag starts with
+    // "dsp_dng"). tags: that frame's text tags and the first value of its integer tags.
+    public static bool IsRecorderDng(string dir, out Dictionary<int, string> tags)
+    {
+        tags = new Dictionary<int, string>();
+        string first;
+        try   // a frame, not the recorder's 16-bit _check_ frames
+        {
+            var dngs = Directory.EnumerateFiles(dir, "*.dng").OrderBy(f => f, StringComparer.OrdinalIgnoreCase).ToList();
+            first = dngs.FirstOrDefault(f => Path.GetFileName(f).IndexOf("_check_", StringComparison.OrdinalIgnoreCase) < 0) ?? dngs.FirstOrDefault();
+        }
+        catch { return false; }
+        if (first == null) return false;
+        // Reads only the IFD and the values it points at, wherever they are: the recorder keeps them in its
+        // 48 KB header, but a tool that rewrites a tag usually puts it at the end of the file
+        try
+        {
+            using (var f = new FileStream(first, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            {
+                Func<long, int, byte[]> at = (o, len) =>
+                {
+                    var r = new byte[len];
+                    if (o < 0 || len < 0 || o + len > f.Length) return null;
+                    f.Position = o;
+                    for (int got = 0, k; got < len; got += k) if ((k = f.Read(r, got, len - got)) <= 0) return null;
+                    return r;
+                };
+                var head = at(0, 8);
+                if (head == null || !(head[0] == 'I' && head[1] == 'I' || head[0] == 'M' && head[1] == 'M')) return false;
+                bool le = head[0] == 'I';
+                Func<byte[], int, int> u16 = (b, o) => le ? b[o] | b[o + 1] << 8 : b[o] << 8 | b[o + 1];
+                Func<byte[], int, long> u32 = (b, o) => le ? (long)(uint)(b[o] | b[o + 1] << 8 | b[o + 2] << 16 | b[o + 3] << 24) : BE(b, o);
+                var ifds = new List<long> { u32(head, 4) };   // IFD0, then its Exif IFD (the recorder's ISO)
+                for (int k = 0; k < ifds.Count; k++)
+                {
+                long ifd = ifds[k];
+                var cb = at(ifd, 2);
+                if (cb == null) { if (k == 0) return false; break; }
+                int count = u16(cb, 0);
+                var ents = at(ifd + 2, 12 * count);
+                if (ents == null) { if (k == 0) return false; break; }
+                for (int i = 0; i < count; i++)
+                {
+                    int e = 12 * i, tag = u16(ents, e), type = u16(ents, e + 2);
+                    long cnt = u32(ents, e + 4);
+                    if (k == 0 && tag == 34665) ifds.Add(u32(ents, e + 8));
+                    if (tags.ContainsKey(tag)) continue;
+                    if (type == 2 && cnt > 0 && cnt < 65536)
+                    {
+                        var s = cnt <= 4 ? ents.Skip(e + 8).Take((int)cnt).ToArray() : at(u32(ents, e + 8), (int)cnt);
+                        if (s != null) tags[tag] = Encoding.ASCII.GetString(s).TrimEnd('\0');
+                    }
+                    else if ((type == 3 || type == 4) && cnt > 0)   // the first value, inline or at its offset
+                    {
+                        int size = type == 3 ? 2 : 4;
+                        var v = cnt * size <= 4 ? ents.Skip(e + 8).Take(4).ToArray() : at(u32(ents, e + 8), 4);
+                        if (v != null) tags[tag] = (type == 3 ? u16(v, 0) : u32(v, 0)).ToString(CultureInfo.InvariantCulture);
+                    }
+                }
+                }
+            }
+        }
+        catch { return false; }
+        string sw;
+        return tags.TryGetValue(305, out sw) && sw.StartsWith("dsp_dng", StringComparison.Ordinal);
+    }
+
+    public static bool IsRecorderDng(string dir) { Dictionary<int, string> tags; return IsRecorderDng(dir, out tags); }
 
     class Track { public string Codec = ""; public uint Version, Scheme, Timescale, Duration; public int Samples; public long First; }
 
