@@ -25,12 +25,12 @@ using ReaLTaiizor.Forms;
 using ReaLTaiizor.Child.Metro;
 using Microsoft.Win32;
 
-// The version shown on the About tab and compared with GitHub release tags (v1.1.0)
+// The version shown on the About tab and compared with GitHub release tags (v1.2.0)
 [assembly: AssemblyTitle("ZRAW Studio")]
 [assembly: AssemblyProduct("ZRAW Studio")]
-[assembly: AssemblyVersion("1.1.0.0")]
-[assembly: AssemblyFileVersion("1.1.0.0")]
-[assembly: AssemblyInformationalVersion("1.1.0")]
+[assembly: AssemblyVersion("1.2.0.0")]
+[assembly: AssemblyFileVersion("1.2.0.0")]
+[assembly: AssemblyInformationalVersion("1.2.0")]
 
 // Z CAM palette
 static class Z
