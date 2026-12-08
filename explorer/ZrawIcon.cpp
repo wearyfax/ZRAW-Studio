@@ -230,7 +230,7 @@ static HBITMAP Dib(int w, int h, void** bits)
 
 struct FrameInfo { int width = 0, height = 0, bits = 0; UINT32 index = 0, count = 0; bool hevc = false; };
 
-// Decodes one raw frame and box-filters its RGGB quads straight down to the thumbnail size.
+// Decodes one raw frame and box-filters its 2x2 Bayer cells (in the frame's own order) straight down to the thumbnail size.
 static HBITMAP RenderZraw(Source& src, const Track& t, UINT cx, FrameInfo* info = nullptr)
 {
     UINT32 count = SampleCount(t), size = 0;
@@ -252,6 +252,7 @@ static HBITMAP RenderZraw(Source& src, const Track& t, UINT cx, FrameInfo* info 
     std::vector<int> n((size_t)ow * oh, 0);
     const float white = (float)((1 << f.bits()) - 1);
     const float blk[4] = { (float)f.black[0], (float)f.black[1], (float)f.black[2], (float)f.black[3] };
+    const int pr = f.cfa_phase(), pb = pr ^ 3;   // cell positions (row-major) of red and blue; the greens are the other two
     for (int qy = 0; qy < qh; qy++)
     {
         const uint16_t* r0 = &cfa[(size_t)(2 * qy) * W];
@@ -262,9 +263,11 @@ static HBITMAP RenderZraw(Source& src, const Track& t, UINT cx, FrameInfo* info 
         {
             int ox = qx * ow / qw;
             float* a = arow + 3 * ox;
-            a[0] += r0[2 * qx] - blk[0];
-            a[1] += (r0[2 * qx + 1] - blk[1] + r1[2 * qx] - blk[2]) * 0.5f;
-            a[2] += r1[2 * qx + 1] - blk[3];
+            const uint16_t* r[2] = { r0, r1 };
+            auto at = [&](int p) { return r[p >> 1][2 * qx + (p & 1)] - blk[p]; };
+            a[0] += at(pr);
+            a[1] += (at(pr ^ 1) + at(pr ^ 2)) * 0.5f;
+            a[2] += at(pb);
             nrow[ox]++;
         }
     }

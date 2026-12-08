@@ -88,7 +88,7 @@ public:
 
     const PreviewSettings& Settings() const { return settings_; }
 
-    // cfa: width x height from DecodeZrawFrame (R G / G B cells). out: (width/2) x (height/2) rgb24.
+    // cfa: width x height from DecodeZrawFrame, 2x2 cells in f's order (cfa_phase). out: (width/2) x (height/2) rgb24.
     void Render(const ZrawFrame& f, const uint16_t* cfa, uint8_t* out) const
     {
         const int W = (int)f.width, H = (int)f.height;
@@ -102,17 +102,19 @@ public:
         // sensor clipped, red and blue would then sit far above green and turn purple, so all channels
         // are capped where the first one saturates: clipped areas come out white.
         const float ceiling = std::fmin(1.0f, std::fmin(wb_r, wb_b));
+        // Cell positions (row-major) of red, the two greens and blue
+        const int pr = f.cfa_phase(), pg1 = pr ^ 1, pg2 = pr ^ 2, pb = pr ^ 3;
 
         for (int y = 0; y < H; y += 2)
         {
             const uint16_t* a = cfa + (size_t)y * W;
-            const uint16_t* b = a + W;
             uint8_t* o = out + (size_t)(y / 2) * (W / 2) * 3;
             for (int x = 0; x < W; x += 2, o += 3)
             {
-                float cr = std::fmin(ceiling, (a[x] - blk[0]) * scale[0] * wb_r);
-                float cg = std::fmin(ceiling, ((a[x + 1] - blk[1]) * scale[1] + (b[x] - blk[2]) * scale[2]) * 0.5f);
-                float cb = std::fmin(ceiling, (b[x + 1] - blk[3]) * scale[3] * wb_b);
+                auto at = [&](int p) { return (a[(p >> 1) * W + x + (p & 1)] - blk[p]) * scale[p]; };
+                float cr = std::fmin(ceiling, at(pr) * wb_r);
+                float cg = std::fmin(ceiling, (at(pg1) + at(pg2)) * 0.5f);
+                float cb = std::fmin(ceiling, at(pb) * wb_b);
                 for (int c = 0; c < 3; ++c)
                 {
                     float v = cam_to_srgb[c][0] * cr + cam_to_srgb[c][1] * cg + cam_to_srgb[c][2] * cb;

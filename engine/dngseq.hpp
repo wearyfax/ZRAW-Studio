@@ -3,7 +3,7 @@
 // Each frame becomes the same photosite buffer and ZrawFrame fields a ZRAW frame gives, so every output
 // path (lossy, denoise, row noise, matrices) takes it as is.
 //
-// Only the recorder's own files are taken (Software "dsp_dng..."): IFD0 holds the CFA image, RGGB,
+// Only the recorder's own files are taken (Software "dsp_dng..."): IFD0 holds the CFA image, any Bayer order,
 // lossless JPEG (compression 7, tiles or strips) or uncompressed. A LinearizationTable (the recorder's
 // noise-matched code, DNG_CODE) is applied on decode, so the photosites come out linear with BlackLevel
 // and WhiteLevel as the file states them. The frame's ColorMatrix1 / ForwardMatrix1 go through unchanged
@@ -364,7 +364,10 @@ inline bool DecodeDngFrame(const DngSeq& seq, const std::vector<uint8_t>& data, 
     const uint32_t W = (uint32_t)t.num(256), H = (uint32_t)t.num(257), bps = (uint32_t)t.num(258), comp = (uint32_t)t.num(259, 0, 1);
     if (W != seq.width || H != seq.height) { err = "frame size changed mid-clip"; return false; }
     if (t.num(262) != 32803 || t.num(277, 0, 1) != 1) { err = "not a CFA image"; return false; }
-    if (t.count(33422) != 4 || t.num(33422, 0) != 0 || t.num(33422, 1) != 1 || t.num(33422, 2) != 1 || t.num(33422, 3) != 2) { err = "not an RGGB pattern"; return false; }
+    int phase = -1;   // where red sits in the 2x2 repeat, as ZrawFrame::bayer_mode counts it
+    for (int p = 0; p < 4 && t.count(33422) == 4; ++p)
+        if (t.num(33422, p) == 0 && t.num(33422, p ^ 1) == 1 && t.num(33422, p ^ 2) == 1 && t.num(33422, p ^ 3) == 2) phase = p;
+    if (phase < 0) { err = "not a Bayer pattern"; return false; }
     if (bps < 8 || bps > 16) { err = "unsupported bits per sample"; return false; }
 
     // Tiles, or strips as full-width tiles
@@ -427,6 +430,7 @@ inline bool DecodeDngFrame(const DngSeq& seq, const std::vector<uint8_t>& data, 
     fr.width = W;
     fr.height = H;
     fr.bitdepth_code = (uint32_t)(seq.bits - 8) / 2;
+    fr.bayer_mode = (uint32_t)phase;
     // BlackLevel: one value, or one per photosite of the 2x2 repeat (R Gr Gb B for RGGB)
     const uint32_t nb = t.count(50714);
     for (int i = 0; i < 4; ++i) fr.black[i] = (uint16_t)std::lround(t.num(50714, nb >= 4 ? i : 0, 0));

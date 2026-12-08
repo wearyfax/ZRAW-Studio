@@ -345,10 +345,10 @@ inline std::vector<RawTag> ShotTags(const ClipShot& s)
 
 // The camera's bad pixel list ((y << 16 | x) words, the 'dpc ' block's or CineForm's BADP) as a DNG
 // OpcodeList1 (tag 51008, big-endian) holding one FixBadPixelsList (DNG 1.3, opcode 5, flagged optional),
-// so raw processors repair those photosites while the raw data stays as recorded: Bayer phase 0 (RGGB,
-// red top left), the points as (row, column), no rectangles. The same layout the in-camera CinemaDNG
-// recorder writes (dsp_dng.c, bad_pixel_ops). Points outside w x h are left out; count 0 when none are left.
-inline RawTag BadPixelOpcodes(std::vector<uint32_t> yx, uint32_t w, uint32_t h)
+// so raw processors repair those photosites while the raw data stays as recorded: the frame's Bayer phase
+// (ZrawFrame::cfa_phase, 0 = RGGB), the points as (row, column), no rectangles. The same layout the in-camera
+// CinemaDNG recorder writes (dsp_dng.c, bad_pixel_ops). Points outside w x h are left out; count 0 when none are left.
+inline RawTag BadPixelOpcodes(std::vector<uint32_t> yx, uint32_t w, uint32_t h, uint32_t phase = 0)
 {
     std::sort(yx.begin(), yx.end());
     yx.erase(std::unique(yx.begin(), yx.end()), yx.end());
@@ -357,7 +357,7 @@ inline RawTag BadPixelOpcodes(std::vector<uint32_t> yx, uint32_t w, uint32_t h)
     if (yx.empty()) return t;
     auto put = [&](uint32_t v) { for (int s = 24; s >= 0; s -= 8) t.data.push_back((uint8_t)(v >> s)); };
     const uint32_t k = (uint32_t)yx.size();
-    for (uint32_t v : {1u, 5u, 0x01030000u, 1u, 12 + 8 * k, 0u, k, 0u}) put(v);   // opcodes; ID, version, flags, bytes; phase, points, rectangles
+    for (uint32_t v : {1u, 5u, 0x01030000u, 1u, 12 + 8 * k, phase, k, 0u}) put(v);   // opcodes; ID, version, flags, bytes; phase, points, rectangles
     for (uint32_t v : yx) { put(v >> 16); put(v & 0xFFFF); }
     t.count = (uint32_t)t.data.size();
     return t;

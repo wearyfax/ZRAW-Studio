@@ -852,7 +852,7 @@ namespace lossy
         w.longs(322, {tw});
         w.longs(323, {f.height});
         w.shorts(33421, {2, 2});
-        w.bytes(33422, {0, 1, 1, 2});
+        w.bytes(33422, {(uint8_t)f.cfa_color(0), (uint8_t)f.cfa_color(1), (uint8_t)f.cfa_color(2), (uint8_t)f.cfa_color(3)});
         const bool ops = o.bad_pixels && o.bad_pixels->count;
         w.bytes(50706, {1, (uint8_t)(ops ? 3 : 2), 0, 0});   // DNGVersion, as Blackmagic writes it; 1.3 with an opcode list
         if (ops) w.add(51008, 7, o.bad_pixels->count, o.bad_pixels->data.data());

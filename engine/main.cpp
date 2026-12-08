@@ -605,6 +605,7 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     RawTag bad_pixels{51008, 7, 0, {}};
     uint32_t frame_w = z.cineform ? z.cineform->width : z.dng ? z.dng->width : 0, frame_h = z.cineform ? z.cineform->height : z.dng ? z.dng->height : 0;
     std::vector<uint32_t> defects = z.cineform ? z.cineform->bad_pixels : std::vector<uint32_t>();
+    uint32_t frame_phase = 0;
     if (!z.cineform && !z.dng && !z.offsets.empty())
     {
         FrameReader f(clip);
@@ -613,13 +614,13 @@ static bool convert_clip(const fs::path& clip, const Options& o)
         std::string err;
         if (f.read(z.offsets[0], z.sizes[0], data) && ParseZrawFrame(data.data(), data.size() - 16, fr, err))
         {
-            frame_w = fr.width; frame_h = fr.height;
+            frame_w = fr.width; frame_h = fr.height; frame_phase = (uint32_t)fr.cfa_phase();
             defects = CameraDefects(fr);
         }
     }
     if (!o.exact && o.scale == DngScale::Full)
     {
-        bad_pixels = z.dng ? z.dng->bad_pixels : BadPixelOpcodes(defects, frame_w, frame_h);   // a recorder DNG's list as recorded
+        bad_pixels = z.dng ? z.dng->bad_pixels : BadPixelOpcodes(defects, frame_w, frame_h, frame_phase);   // a recorder DNG's list as recorded
         if (!o.progress && bad_pixels.count) fprintf(stderr, "bad pixels: %u from the camera's list, marked in every DNG\n", (bad_pixels.count - 32) / 8);
     }
     // For --delete-originals: each frame's output path, the bytes written for it, and the source clip's size before conversion

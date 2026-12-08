@@ -35,6 +35,12 @@ struct ZrawFrame
                                         // follows Auto ISO; 0 when the frame doesn't say (ZRAW records it once per clip)
 
     int bits() const { return 8 + 2 * (int)bitdepth_code; }
+    // The 2x2 color order. bayer_mode is HiSilicon's Bayer format (0 RGGB, 1 GRBG, 2 GBRG, 3 BGGR), which is
+    // also where red sits in the cell (bit 0: right column, bit 1: bottom row) and DNG's BayerPhase. The
+    // decoder keeps the sensor's order: E2 open gate clips record mode 3 and come out BGGR, the rest mode 0.
+    int cfa_phase() const { return (int)(bayer_mode & 3); }
+    // Color of 2x2 position i (row-major), as DNG's CFAPattern numbers them: 0 red, 1 green, 2 blue
+    int cfa_color(int i) const { static const uint8_t rggb[4] = {0, 1, 1, 2}; return rggb[(i ^ cfa_phase()) & 3]; }
 };
 
 // The camera's bad pixel list from a frame's 'dpc ' block (frame 0 on the E2), every table, bright and

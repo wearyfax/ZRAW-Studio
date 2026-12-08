@@ -188,7 +188,7 @@ inline void SetDngTags(tinydngwriter::DNGImage& img, const ZrawFrame& f, uint32_
     img.SetDNGVersion(1, ops ? 3 : 2, 0, 0);   // opcode lists came with DNG 1.3
     if (ops) img.SetCustomField(51008, tinydngwriter::TIFF_UNDEFINED, stamp->bad_pixels->count, stamp->bad_pixels->data.data());
     img.SetCFARepeatPatternDim(2, 2);
-    uint8_t pattern[4] = {0, 1, 1, 2};
+    uint8_t pattern[4] = {(uint8_t)f.cfa_color(0), (uint8_t)f.cfa_color(1), (uint8_t)f.cfa_color(2), (uint8_t)f.cfa_color(3)};
     img.SetCFAPattern(4, pattern);
     if (exact)   // zraw-parser's tag, byte for byte: full scale, stored as a RATIONAL
     {

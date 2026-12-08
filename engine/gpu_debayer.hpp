@@ -6,9 +6,10 @@
 // one memcpy. mpv is told the picture is width x height (video-aspect-override), so it shows the
 // shader's output pixel for pixel.
 //
-// Each frame's metadata rides in the unused top 4 bits of the first 32 photosites of row 0 (samples
-// are at most 12 bits), as eight 16-bit words, least significant nibble first:
+// Each frame's metadata rides in the unused top 4 bits of the first 36 photosites of row 0 (samples
+// are at most 12 bits), as nine 16-bit words, least significant nibble first:
 //   0..2 = AWB gains r, g, b   3 = bit depth   4..7 = black level per 2x2 CFA position (row-major)
+//   8 = Bayer phase (ZrawFrame::cfa_phase: where red sits in the 2x2 cell)
 // 14-bit footage is shifted down to 12 bits on the way (a picture on screen doesn't need the last two).
 //
 // The shader rebuilds RGB at full resolution with Malvar-He-Cutler (a 5x5 linear demosaic that keeps
@@ -30,10 +31,11 @@ inline void PackFullResFrame(const ZrawFrame& f, const uint16_t* cfa, uint8_t* o
     if (down) { uint16_t* o = (uint16_t*)out; for (size_t i = 0; i < n; ++i) o[i] = (uint16_t)(cfa[i] >> down); }
     else memcpy(out, cfa, n * 2);
     auto clamp16 = [](uint32_t v) { return (uint16_t)(v > 65535 ? 65535 : v); };
-    const uint16_t meta[8] = {clamp16(f.awb_r), clamp16(f.awb_g), clamp16(f.awb_b), (uint16_t)(f.bits() - down),
-                              (uint16_t)(f.black[0] >> down), (uint16_t)(f.black[1] >> down), (uint16_t)(f.black[2] >> down), (uint16_t)(f.black[3] >> down)};
+    const uint16_t meta[9] = {clamp16(f.awb_r), clamp16(f.awb_g), clamp16(f.awb_b), (uint16_t)(f.bits() - down),
+                              (uint16_t)(f.black[0] >> down), (uint16_t)(f.black[1] >> down), (uint16_t)(f.black[2] >> down), (uint16_t)(f.black[3] >> down),
+                              (uint16_t)f.cfa_phase()};
     uint16_t* row0 = (uint16_t*)out;
-    for (int i = 0; i < 32; ++i) row0[i] = (uint16_t)((row0[i] & 0x0FFF) | (((meta[i / 4] >> (4 * (i % 4))) & 0xF) << 12));
+    for (int i = 0; i < 36; ++i) row0[i] = (uint16_t)((row0[i] & 0x0FFF) | (((meta[i / 4] >> (4 * (i % 4))) & 0xF) << 12));
 }
 
 // The camera -> linear sRGB matrix is nine parameters too (zm0..zm8, row-major), set per clip from
@@ -104,14 +106,15 @@ vec4 hook()
     float white = exp2(zword(3)) - 1.0;
     float wb_r = zword(0) / max(zword(1), 1.0) * wb_red;
     float wb_b = zword(2) / max(zword(1), 1.0) * wb_blue;
-    float cfa_wb[4] = float[4](wb_r, 1.0, 1.0, wb_b);   // R G / G B
+    float cfa_wb[4] = float[4](wb_r, 1.0, 1.0, wb_b);   // by color position in an RGGB cell
+    int phase = int(zword(8));                          // red's position in this frame's cell
     // Each channel saturates at its own white-balance gain; cap all of them where the first one
     // saturates, so sensor-clipped highlights come out white instead of purple
     zceiling = min(1.0, min(wb_r, wb_b));
     for (int i = 0; i < 4; ++i)
     {
         zblack[i] = zword(4 + i);
-        zgain[i] = cfa_wb[i] / (white - zblack[i]);
+        zgain[i] = cfa_wb[i ^ phase] / (white - zblack[i]);
     }
 
     float c = zs(o);
@@ -130,7 +133,7 @@ vec4 hook()
     float rb_at_g_v = (5.0 * c + 4.0 * vert1 - vert2 - diag + 0.5 * horiz2) / 8.0;    // color above/below a G
 
     vec3 cam;
-    bool odd_x = (o.x & 1) == 1, odd_y = (o.y & 1) == 1;
+    bool odd_x = ((o.x ^ phase) & 1) == 1, odd_y = ((o.y ^ (phase >> 1)) & 1) == 1;   // as if the cell were RGGB
     if (!odd_x && !odd_y)     cam = vec3(c, g_at_rb, rb_at_br);       // R site
     else if (odd_x && odd_y)  cam = vec3(rb_at_br, g_at_rb, c);       // B site
     else if (odd_x)           cam = vec3(rb_at_g_h, c, rb_at_g_v);    // G in a red row
