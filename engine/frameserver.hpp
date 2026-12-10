@@ -133,6 +133,7 @@ public:
     // Camera -> linear sRGB for this clip and the chosen source, row-major (the shader's zm0..zm8)
     const float* Matrix() const { return matrix_; }
     bool FullRes() const { return full_; }
+    const ZrawFrame* First() const { return first_ok_ ? &first_ : nullptr; }   // the clip's first frame, parsed
     size_t DefectCount() const { return defects_.size(); }
     const char* Format() const { return full_ ? "rgba64" : "rgb24"; }
     int Width() const { return full_ ? clip_.width / 4 : clip_.width / 2; }

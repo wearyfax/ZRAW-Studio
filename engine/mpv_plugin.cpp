@@ -18,6 +18,8 @@
 #define MPV_CPLUGIN_DYNAMIC_SYM   // mpv fills in the API function pointers when it loads the plugin
 #include <mpv/client.h>
 #include <mpv/stream_cb.h>
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include "frameserver.hpp"
 
@@ -104,6 +106,80 @@ namespace
         mpv_command(g_mpv, v.data());
     }
 
+    // A panel shown with mpv's stats (i, I) while a ZRAW or CineForm RAW clip plays. mpv's own Size and Video lines
+    // describe what this plugin hands it: packed raw frames (4 photosites a pixel at 4K, "raw video", uncompressed
+    // size and bitrate) that the shader turns into sRGB / BT.709. The panel gives the clip's real format and bitrate.
+    // Touched only on the event loop's thread.
+    std::string g_panel_clip;   // the clip's lines, made on load; empty for other files
+    int g_panel = 0;            // 0 hidden, 1 shown until g_panel_until (i), 2 shown until toggled off (I)
+    std::chrono::steady_clock::time_point g_panel_until;
+
+    std::string ass_safe(std::string s)   // metadata text can't start ASS override blocks
+    {
+        s.erase(std::remove_if(s.begin(), s.end(), [](char c) { return c == '{' || c == '}' || c == '\\'; }), s.end());
+        return s;
+    }
+
+    std::string panel_line(const char* label, const std::string& value)
+    {
+        return value.empty() ? "" : std::string("{\\b1}") + label + "{\\b0}  " + value + "\\N";
+    }
+
+    std::string clip_panel(const ZrawClip& clip, const FrameServer& server)
+    {
+        static const char* order[] = {"RGGB", "GRBG", "GBRG", "BGGR"};
+        const ZrawFrame* first = server.First();
+        char t[160];
+        std::string s;
+        snprintf(t, sizeof(t), "%s, %d-bit Bayer %s", clip.Cineform() ? "CineForm RAW" : "ZRAW", clip.bits, first ? order[first->cfa_phase()] : "");
+        s += panel_line("Source:", t);
+        snprintf(t, sizeof(t), "%d x %d   %.3f fps   %d frames", clip.width, clip.height, clip.fps, clip.frames);
+        s += panel_line("Sensor:", t);
+        std::error_code ec;
+        const double bytes = (double)std::filesystem::file_size(clip.path, ec);
+        if (!ec && clip.frames > 0 && clip.fps > 0)
+        {
+            snprintf(t, sizeof(t), "%.0f Mbps (file average, audio included)", bytes * 8 / (clip.frames / clip.fps) / 1e6);
+            s += panel_line("Bitrate:", t);
+        }
+        // How it was shot: ZRAW clips carry Z CAM's metadata keys, CineForm RAW only its white balance
+        const ClipShot shot = ReadClipShot(clip.path, 0, 0);
+        std::string cam = ass_safe(shot.model);
+        auto add = [&](const std::string& part) { if (!part.empty()) cam += (cam.empty() ? "" : "   ") + part; };
+        if (shot.iso) add("ISO " + std::to_string(shot.iso));
+        if (shot.shutter_num == 1) add("1/" + std::to_string(shot.shutter_den));
+        else if (shot.shutter_den) { snprintf(t, sizeof(t), "%.4g s", (double)shot.shutter_num / shot.shutter_den); add(t); }
+        if (shot.fnumber > 0) { snprintf(t, sizeof(t), "F%.1f", shot.fnumber); add(t); }
+        add(ass_safe(shot.lens));
+        for (auto& kv : ReadClipMeta(clip.path))   // "4900K" as recorded; "temperature" is the camera's own, in °C
+            if (kv.first == "whiteBalanceKelvin" && atoi(kv.second.c_str()) > 0) add("WB " + ass_safe(kv.second) + (isdigit((unsigned char)kv.second.back()) ? " K" : ""));
+        s += panel_line("Camera:", cam);
+        snprintf(t, sizeof(t), "%s   %zu defective photosites repaired", server.FullRes() ? "4K, debayered on the GPU" : "half resolution, on the CPU", server.DefectCount());
+        s += panel_line("Decode:", t);
+        return s;
+    }
+
+    // Draws, updates or hides the panel for the current state
+    void draw_panel()
+    {
+        static const char* matrices[] = {"ZRAW Studio", "ZCam-DNG", "camera built-in", "VideoSuite"};   // kPreviewMatrixNames, as the Player tab names them
+        if (!g_panel || g_panel_clip.empty())
+        {
+            command({"osd-overlay", "1", "none", ""});
+            return;
+        }
+        PreviewSettings s;
+        {
+            std::lock_guard<std::mutex> l(g_m);
+            s = g_settings;
+        }
+        char look[160];
+        snprintf(look, sizeof(look), "%s matrix   exposure %+.2f   WB red x%.2f blue x%.2f", matrices[s.matrix & 3], s.exposure, s.wb_red, s.wb_blue);
+        const std::string text = "{\\an9\\fs16\\bord1.5\\shad0\\1c&HFFFFFF&\\3c&H202020&}{\\b1}ZRAW Studio{\\b0}\\N" + g_panel_clip +
+                                 panel_line("Look:", look) + "{\\i1}mpv's own Size and Video lines describe the packed raw stream it plays\\Nand the sRGB / BT.709 picture the debayer shader makes from it{\\i0}";
+        command({"osd-overlay", "1", "ass-events", text.c_str()});
+    }
+
     // The stream callbacks and on_load are function-try-blocks: an exception escaping into mpv's C code would
     // call std::terminate and take the player down, so a damaged file fails to load instead
     int open_stream(void*, char* uri, mpv_stream_cb_info* info)
@@ -188,6 +264,8 @@ namespace
             g_current_path = path;
             settings = g_settings;
         }
+        g_panel_clip = src ? clip_panel(*src->clip, *src->server) : "";
+        draw_panel();   // a panel left on (I) follows to the next clip, and hides for other files
         if (!src) command({"disable-section", "zraw"});   // mpv's own keys, including Ctrl+H for hardware decoding
         if (hevc)
         {
@@ -229,6 +307,13 @@ namespace
     {
         if (msg->num_args < 1) return;
         std::string what = msg->args[0];
+        if (what == "panel")   // i shows it as long as mpv's stats (4 s), I toggles it
+        {
+            if (msg->num_args > 1 && !strcmp(msg->args[1], "toggle")) g_panel = g_panel == 2 ? 0 : 2;
+            else if (g_panel != 2) { g_panel = 1; g_panel_until = std::chrono::steady_clock::now() + std::chrono::seconds(4); }   // ponytail: stats' default duration; read script-opts/stats.conf if someone changes it
+            draw_panel();
+            return;
+        }
         double v = msg->num_args > 1 ? atof(msg->args[1]) : 0;
         std::shared_ptr<PreviewSource> src;
         PreviewSettings s;
@@ -271,6 +356,7 @@ namespace
         char text[96];
         snprintf(text, sizeof(text), "Exposure %+.2f stops   WB red x%.2f blue x%.2f", s.exposure, s.wb_red, s.wb_blue);
         command({"show-text", text});
+        if (g_panel) draw_panel();   // its Look line
     }
 }
 
@@ -298,12 +384,19 @@ extern "C" __declspec(dllexport) int mpv_open_cplugin(mpv_handle* handle)
         {"Ctrl+0", "exposure 0"}, {"Ctrl+RIGHT", "warmth 0.1"}, {"Ctrl+LEFT", "warmth -0.1"},
         {"Ctrl+Shift+RIGHT", "warmth 0.05"}, {"Ctrl+Shift+LEFT", "warmth -0.05"}, {"Ctrl+h", "resolution"}};
     for (auto& b : binds) keys += std::string(b[0]) + " script-message-to " + me + " " + b[1] + "\n";
+    // mpv's stats keys, plus the clip panel beside them
+    keys += "i script-binding stats/display-stats; script-message-to " + me + " panel show\n";
+    keys += "I script-binding stats/display-stats-toggle; script-message-to " + me + " panel toggle\n";
     command({"define-section", "zraw", keys.c_str(), "force"});
 
     while (true)
     {
-        mpv_event* e = mpv_wait_event(g_mpv, -1);
+        double wait = -1;
+        if (g_panel == 1) wait = std::max(0.0, std::chrono::duration<double>(g_panel_until - std::chrono::steady_clock::now()).count());
+        mpv_event* e = mpv_wait_event(g_mpv, wait);
+        if (g_panel == 1 && std::chrono::steady_clock::now() >= g_panel_until) { g_panel = 0; draw_panel(); }
         if (e->event_id == MPV_EVENT_SHUTDOWN) break;
+        if (e->event_id == MPV_EVENT_END_FILE) { g_panel_clip.clear(); draw_panel(); }
         if (e->event_id == MPV_EVENT_HOOK)
         {
             auto hook = (mpv_event_hook*)e->data;
