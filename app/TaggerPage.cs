@@ -78,7 +78,12 @@ public class TaggerPage : UserControl
             IconText();
         };
         IconText();
-        log.HandleCreated += (s, e) => Write(L.T("Finds the ZRAW clips among your H.265 clips by looking inside each file, and adds the ZRAW_ prefix to their names. Drop a folder of .MOV clips here."));
+        log.HandleCreated += (s, e) =>
+        {
+            Write(L.T("Finds the ZRAW clips among your H.265 clips by looking inside each file, and adds the ZRAW_ prefix to their names. Drop a folder of .MOV clips here."));
+            try { if (IconHandler.Outdated) IconHandler.Install(Write, true); }   // an older ZRAW Studio installed it
+            catch (Exception ex) { Write(L.F("ERROR: {0}", ex.Message)); }
+        };
     }
 
     void Write(string s) { Z.Write(log, s); }

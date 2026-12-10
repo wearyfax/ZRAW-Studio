@@ -1,8 +1,9 @@
 // ZrawIcon.dll: Explorer add-ons for .MOV and .ZRAW, registered per user from ZRAW Studio's Tagger tab.
 //  - Icon handler: clips whose video track is ZRAW (stsd fourcc 'zraw') get the ZRAW icon;
 //    every other .MOV gets its normal association icon.
-//  - Thumbnail handler: ZRAW clips get a thumbnail decoded from the raw frame ~10% into the clip;
-//    every other .MOV is handed to Windows' own Media Foundation thumbnailer, so H.265 is unchanged.
+//  - Thumbnail handler: ZRAW and CineForm RAW clips get a thumbnail decoded from the raw frame ~10%
+//    into the clip; every other .MOV is handed to Windows' own Media Foundation thumbnailer, so H.265
+//    is unchanged.
 //  - Preview handler (Explorer's Preview pane): the same frame at 1920x1080 with a caption; other
 //    .MOV files show Windows' thumbnail frame, since nothing else previews .MOV here.
 // Runs inside Explorer / the thumbnail host, so it never throws and fails toward "normal behavior".
@@ -20,8 +21,12 @@
 #include <new>
 #include <vector>
 #include <string>
+#include <algorithm>
 #include "../engine/zraw.hpp"
 #include "../engine/hevc_frame.hpp"   // HEVC ZRAW: descrambled and decoded by Media Foundation
+#include "../engine/cineform.hpp"     // CineForm RAW: the GoPro SDK's decoder
+#include "../engine/camera_color.hpp" // matrices for cameras other than the E2
+#include "../engine/dngseq.hpp"       // CinemaDNG frames from the in-camera recorder
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "propsys.lib")
@@ -117,7 +122,7 @@ static bool ReadMoov(Source& src, std::vector<BYTE>& moov)
 }
 
 struct Box { const BYTE* p = nullptr; size_t n = 0; };   // atom payload
-struct Track { bool zraw = false; Box stsz, stco, co64, stsc; };
+struct Track { bool zraw = false, cfhd = false, prores = false; Box stsz, stco, co64, stsc; };
 
 // moov > trak > mdia > minf > stbl > (stsd, stsz, stco/co64, stsc). A real file nests four deep; the depth limit
 // keeps a crafted file of nested boxes from overflowing the stack inside explorer.exe, which no catch can stop.
@@ -139,6 +144,8 @@ static void Walk(const BYTE* b, size_t p, size_t end, std::vector<Track>& tracks
             Track& tr = tracks.back();
             // stsd payload: version/flags, entry count, then the first entry's size and fourcc
             if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "zraw", 4)) tr.zraw = true;
+            else if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "CFHD", 4)) tr.cfhd = true;
+            else if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "ap", 2)) tr.prores = true;   // apch apcn apcs apco ap4h ap4x
             else if (!memcmp(t, "stsz", 4)) tr.stsz = box;
             else if (!memcmp(t, "stco", 4)) tr.stco = box;
             else if (!memcmp(t, "co64", 4)) tr.co64 = box;
@@ -153,6 +160,16 @@ static bool Tracks(Source& src, std::vector<BYTE>& moov, std::vector<Track>& tra
     if (!ReadMoov(src, moov)) return false;
     Walk(moov.data(), 0, moov.size(), tracks);
     return true;
+}
+
+// A ProRes clip a Z CAM camera recorded (its moov carries com.zcam.camera.* metadata keys). Only these get the proxy
+// fallback, so ProRes from anywhere else is left entirely to Windows.
+static bool ZcamProres(const std::vector<BYTE>& moov, const std::vector<Track>& tracks)
+{
+    static const char key[] = "com.zcam.camera.";
+    bool prores = false;
+    for (auto& t : tracks) prores = prores || t.prores;
+    return prores && std::search(moov.begin(), moov.end(), key, key + sizeof(key) - 1) != moov.end();
 }
 
 static UINT32 SampleCount(const Track& t) { return t.stsz.n >= 12 ? (UINT32)BE(t.stsz.p + 8, 4) : 0; }
@@ -228,9 +245,11 @@ static HBITMAP Dib(int w, int h, void** bits)
     return CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, bits, NULL, 0);
 }
 
-struct FrameInfo { int width = 0, height = 0, bits = 0; UINT32 index = 0, count = 0; bool hevc = false; };
+struct FrameInfo { int width = 0, height = 0, bits = 0; UINT32 index = 0, count = 0; bool hevc = false, cineform = false; };
 
-// Decodes one raw frame and box-filters its 2x2 Bayer cells (in the frame's own order) straight down to the thumbnail size.
+static HBITMAP RenderCfa(const ZrawFrame& f, const uint16_t* cfa, UINT cx);
+
+// Decodes one raw frame and renders it at the thumbnail size
 static HBITMAP RenderZraw(Source& src, const Track& t, UINT cx, FrameInfo* info = nullptr)
 {
     UINT32 count = SampleCount(t), size = 0;
@@ -240,11 +259,18 @@ static HBITMAP RenderZraw(Source& src, const Track& t, UINT cx, FrameInfo* info 
     if (!src.Read(off, data.data(), size)) { Log(L"read failed at %I64u size %u", off, size); return NULL; }
     ZrawFrame f; std::string err;
     if (!ParseZrawFrame(data.data(), size, f, err)) { Log(L"parse failed: %S", err.c_str()); return NULL; }
-    const int W = (int)f.width, H = (int)f.height, qw = W / 2, qh = H / 2;
+    const int W = (int)f.width, H = (int)f.height;
     if (info) { info->width = W; info->height = H; info->bits = f.bits(); info->index = count / 10; info->count = count; }
     std::vector<uint16_t> cfa((size_t)W * H);
     DecodeZrawFrame(f, cfa.data());
+    return RenderCfa(f, cfa.data(), cx);
+}
 
+// Box-filters a decoded frame's 2x2 Bayer cells (in the frame's own order) down to the thumbnail size, then white
+// balance, matrix, auto exposure and the sRGB curve
+static HBITMAP RenderCfa(const ZrawFrame& f, const uint16_t* cfa, UINT cx)
+{
+    const int W = (int)f.width, H = (int)f.height, qw = W / 2, qh = H / 2;
     const int big = qw > qh ? qw : qh;
     const int ow = cx >= (UINT)big ? qw : (int)((INT64)qw * cx / big), oh = cx >= (UINT)big ? qh : (int)((INT64)qh * cx / big);
     if (ow < 1 || oh < 1) return NULL;
@@ -275,6 +301,9 @@ static HBITMAP RenderZraw(Source& src, const Track& t, UINT cx, FrameInfo* info 
     // White balance from the frame's own AWB gains (the numbers zrawdng writes as AsShotNeutral).
     float wr = f.awb_r && f.awb_g ? (float)f.awb_r / f.awb_g : 1.f, wb = f.awb_b && f.awb_g ? (float)f.awb_b / f.awb_g : 1.f;
     float m[3][3]; CamToSrgb(m);
+    double other[9];   // not an E2 (the F6): the matrix ZRAW Studio's previews use, since the fixed one is the E2's
+    if (f.other_sensor && PreviewSourceMatrix(f, ColorSource::Ours, other))
+        for (int r = 0; r < 3; r++) for (int c = 0; c < 3; c++) m[r][c] = (float)other[3 * r + c];
     double lum = 0;
     for (size_t i = 0; i < n.size(); i++)
     {
@@ -305,6 +334,28 @@ static HBITMAP RenderZraw(Source& src, const Track& t, UINT cx, FrameInfo* info 
     return hbm;
 }
 
+// CineForm RAW (the E2 and F6 recorder): the sample 10% in, decoded by the GoPro SDK. Null for CineForm that isn't
+// raw, which Windows' own thumbnailer then gets.
+static HBITMAP RenderCineform(Source& src, const Track& t, UINT cx, FrameInfo* info = nullptr)
+{
+    UINT32 count = SampleCount(t), size = 0;
+    UINT64 off = 0;
+    if (!count || !FindSample(t, count / 10, off, size) || size > (256u << 20)) return NULL;
+    std::vector<uint8_t> data(size);
+    CineformSample s;
+    if (!src.Read(off, data.data(), size) || !ParseCineformSample(data.data(), size, s) || !s.bayer()) return NULL;
+    // The SDK keeps worker threads that outlive the decode; pin this DLL so COM never unloads it under them
+    HMODULE self;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, (LPCWSTR)&g_mod, &self);
+    CineformClip clip;   // the clip keys aren't read here: a sample without RawBitDepth or BlackLevel gets the E2's 12-bit defaults
+    ZrawFrame f;
+    std::vector<uint16_t> cfa;
+    std::string err;
+    if (!DecodeCineformFrame(clip, data.data(), size, f, cfa, err)) { Log(L"CineForm decode failed: %S", err.c_str()); return NULL; }
+    if (info) { info->width = (int)f.width; info->height = (int)f.height; info->bits = f.bits(); info->index = count / 10; info->count = count; info->cineform = true; }
+    return RenderCfa(f, cfa.data(), cx);
+}
+
 // HEVC ZRAW (later firmware): the frame 10% in, decoded by Windows' HEVC decoder, at most 1920 wide
 static HBITMAP RenderHevc(Source& src, UINT cx, FrameInfo* info = nullptr)
 {
@@ -330,28 +381,18 @@ static HBITMAP RenderHevc(Source& src, UINT cx, FrameInfo* info = nullptr)
     return hbm;
 }
 
-// Not ZRAW: ask the .MOV property handler (Media Foundation) for its thumbnail, which is what
-// Explorer uses when no thumbnail handler is registered, and scale it with WIC.
-static HRESULT Delegate(IStream* s, UINT cx, HBITMAP* out)
+// Decodes an image file in a stream with WIC (whatever codecs Windows has) and scales it to fit cx
+static HRESULT ScaleStream(IStream* img, UINT cx, HBITMAP* out)
 {
-    wchar_t clsid[64]; DWORD cb = sizeof(clsid); CLSID handler;
-    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PropertySystem\\PropertyHandlers\\.mov",
-                     NULL, RRF_RT_REG_SZ, NULL, clsid, &cb) != ERROR_SUCCESS || FAILED(CLSIDFromString(clsid, &handler))) return E_FAIL;
-    LARGE_INTEGER zero = {};
-    s->Seek(zero, STREAM_SEEK_SET, NULL);
-
     HRESULT hr;
-    IInitializeWithStream* iws = NULL; IPropertyStore* ps = NULL; IWICImagingFactory* wic = NULL;
+    IWICImagingFactory* wic = NULL;
     IWICBitmapDecoder* dec = NULL; IWICBitmapFrameDecode* frame = NULL; IWICBitmapScaler* sc = NULL; IWICFormatConverter* cv = NULL;
-    PROPVARIANT v; PropVariantInit(&v);
     UINT w = 0, h = 0, ow = 0, oh = 0;
     void* bits = NULL;
-    if (FAILED(hr = CoCreateInstance(handler, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&iws)))) goto done;
-    if (FAILED(hr = iws->Initialize(s, STGM_READ)) || FAILED(hr = iws->QueryInterface(IID_PPV_ARGS(&ps)))) goto done;
-    if (FAILED(hr = ps->GetValue(PKEY_ThumbnailStream, &v))) goto done;
-    if (v.vt != VT_STREAM) { hr = E_FAIL; goto done; }
+    LARGE_INTEGER zero = {};
+    img->Seek(zero, STREAM_SEEK_SET, NULL);
     if (FAILED(hr = CoCreateInstance(CLSID_WICImagingFactory, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))) goto done;
-    if (FAILED(hr = wic->CreateDecoderFromStream(v.pStream, NULL, WICDecodeMetadataCacheOnDemand, &dec))) goto done;
+    if (FAILED(hr = wic->CreateDecoderFromStream(img, NULL, WICDecodeMetadataCacheOnDemand, &dec))) goto done;
     if (FAILED(hr = dec->GetFrame(0, &frame)) || FAILED(hr = frame->GetSize(&w, &h))) goto done;
     if (!w || !h) { hr = E_FAIL; goto done; }
     if (w >= h) { ow = w > cx ? cx : w; oh = (UINT)((UINT64)h * ow / w); }
@@ -365,15 +406,136 @@ static HRESULT Delegate(IStream* s, UINT cx, HBITMAP* out)
     if (!*out) { hr = E_OUTOFMEMORY; goto done; }
     if (FAILED(hr = cv->CopyPixels(NULL, ow * 4, ow * oh * 4, (BYTE*)bits))) { DeleteObject(*out); *out = NULL; }
 done:
-    PropVariantClear(&v);
     if (cv) cv->Release();
     if (sc) sc->Release();
     if (frame) frame->Release();
     if (dec) dec->Release();
     if (wic) wic->Release();
+    return hr;
+}
+
+// Not ZRAW: ask the .MOV property handler (Media Foundation) for its thumbnail, which is what
+// Explorer uses when no thumbnail handler is registered, and scale it with WIC.
+static HRESULT Delegate(IStream* s, UINT cx, HBITMAP* out)
+{
+    wchar_t clsid[64]; DWORD cb = sizeof(clsid); CLSID handler;
+    if (RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\PropertySystem\\PropertyHandlers\\.mov",
+                     NULL, RRF_RT_REG_SZ, NULL, clsid, &cb) != ERROR_SUCCESS || FAILED(CLSIDFromString(clsid, &handler))) return E_FAIL;
+    LARGE_INTEGER zero = {};
+    s->Seek(zero, STREAM_SEEK_SET, NULL);
+    HRESULT hr;
+    IInitializeWithStream* iws = NULL; IPropertyStore* ps = NULL;
+    PROPVARIANT v; PropVariantInit(&v);
+    if (SUCCEEDED(hr = CoCreateInstance(handler, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&iws))) &&
+        SUCCEEDED(hr = iws->Initialize(s, STGM_READ)) && SUCCEEDED(hr = iws->QueryInterface(IID_PPV_ARGS(&ps))) &&
+        SUCCEEDED(hr = ps->GetValue(PKEY_ThumbnailStream, &v)))
+        hr = v.vt == VT_STREAM ? ScaleStream(v.pStream, cx, out) : E_FAIL;
+    PropVariantClear(&v);
     if (ps) ps->Release();
     if (iws) iws->Release();
     return hr;
+}
+
+// The isolated host gives us a stream that knows only its file's name, so the folder comes from the open file handle
+// behind it (this process's handle with that name and size). Empty when none matches.
+static std::wstring StreamPath(IStream* s)
+{
+    STATSTG st = {};
+    if (FAILED(s->Stat(&st, STATFLAG_DEFAULT)) || !st.pwcsName) return L"";
+    std::wstring leaf = L"\\" + std::wstring(st.pwcsName);
+    CoTaskMemFree(st.pwcsName);
+    typedef LONG (NTAPI* QuerySystemInformation)(ULONG, PVOID, ULONG, PULONG);
+    QuerySystemInformation query = (QuerySystemInformation)GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQuerySystemInformation");
+    if (!query) return L"";
+    struct Entry { PVOID object; ULONG_PTR pid, handle; ULONG access; USHORT creator, type; ULONG attributes, reserved; };   // SYSTEM_HANDLE_TABLE_ENTRY_INFO_EX
+    std::vector<BYTE> buf(8u << 20);
+    ULONG need = 0;
+    LONG status;
+    while ((status = query(0x40 /* SystemExtendedHandleInformation */, buf.data(), (ULONG)buf.size(), &need)) == (LONG)0xC0000004 && buf.size() < (256u << 20))
+        buf.resize(buf.size() * 2);
+    if (status < 0) return L"";
+    const ULONG_PTR count = std::min<ULONG_PTR>(*(ULONG_PTR*)buf.data(), (buf.size() - 2 * sizeof(ULONG_PTR)) / sizeof(Entry));
+    const Entry* e = (const Entry*)(buf.data() + 2 * sizeof(ULONG_PTR));
+    const ULONG_PTR me = GetCurrentProcessId();
+    for (ULONG_PTR i = 0; i < count; i++)
+    {
+        if (e[i].pid != me) continue;
+        HANDLE h = (HANDLE)e[i].handle;
+        LARGE_INTEGER size;
+        if (GetFileType(h) != FILE_TYPE_DISK || !GetFileSizeEx(h, &size) || (UINT64)size.QuadPart != st.cbSize.QuadPart) continue;
+        wchar_t p[2048];
+        DWORD n = GetFinalPathNameByHandleW(h, p, ARRAYSIZE(p), VOLUME_NAME_DOS);
+        if (!n || n >= ARRAYSIZE(p) || n < leaf.size() || _wcsicmp(p + n - leaf.size(), leaf.c_str())) continue;
+        return std::wstring(p, n);   // keeps the \\?\ (or \\?\UNC\) prefix, which opening the proxy accepts
+    }
+    return L"";
+}
+
+// Delegate(), and when that fails on a Z CAM ProRes clip (Windows has no ProRes decoder) the proxy the camera writes
+// beside it: a small H.265 file of the same name in proxy\. Every other clip only ever gets Delegate().
+static HRESULT DelegateOrProxy(IStream* s, UINT cx, HBITMAP* out, bool zcamProres)
+{
+    HRESULT hr = Delegate(s, cx, out);
+    if (SUCCEEDED(hr) || !zcamProres) return hr;
+    std::wstring path = StreamPath(s);
+    size_t slash = path.find_last_of(L'\\');
+    IStream* proxy = NULL;
+    if (slash != std::wstring::npos &&
+        SUCCEEDED(SHCreateStreamOnFileEx((path.substr(0, slash + 1) + L"proxy\\" + path.substr(slash + 1)).c_str(), STGM_READ | STGM_SHARE_DENY_NONE, 0, FALSE, NULL, &proxy)))
+    {
+        hr = Delegate(proxy, cx, out);
+        proxy->Release();
+    }
+    return hr;
+}
+
+// A CinemaDNG frame from the Z CAM recorder (Software "dsp_dng..."): the whole file (12 MB), decoded like a ZRAW frame.
+// Null for any other DNG. The recorder writes its IFD at the start, so the first 64 KB decide that without reading
+// all of a large photo; a DNG whose IFD a tool moved further in counts as not ours.
+static HBITMAP RenderDng(Source& src, UINT cx)
+{
+    std::vector<uint8_t> head((size_t)std::min<UINT64>(src.size, 64u << 10));
+    dngseq_detail::Tiff t;
+    if (head.size() < 16 || !src.Read(0, head.data(), (DWORD)head.size()) || !t.parse(head.data(), head.size()) ||
+        t.text(305).compare(0, 7, "dsp_dng") || src.size > (256u << 20)) return NULL;
+    std::vector<uint8_t> data((size_t)src.size + 16, 0);   // the decoder reads 16 bytes past the end
+    if (!src.Read(0, data.data(), (DWORD)src.size)) return NULL;
+    DngSeq seq;
+    ZrawFrame f;
+    std::vector<uint16_t> cfa;
+    std::string err;
+    t = dngseq_detail::Tiff();
+    if (!t.parse(data.data(), (size_t)src.size) || !ReadDngClip(t, seq, err) || !DecodeDngFrame(seq, data, f, cfa, err)) { Log(L"DNG failed: %S", err.c_str()); return NULL; }
+    return RenderCfa(f, cfa.data(), cx);
+}
+
+// Every DNG that isn't the Z CAM recorder's goes to the thumbnail handler Windows has for .dng (the Photo Thumbnail
+// Provider and the Raw Image Extension's decoders), the same as if ZRAW Studio weren't installed.
+static HRESULT DelegateDng(IStream* s, UINT cx, HBITMAP* out, WTS_ALPHATYPE* alpha)
+{
+    // Where Windows looks, minus our own HKCU entry on .dng
+    static const struct { HKEY root; const wchar_t* key; } where[] = {
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Classes\\.dng\\ShellEx\\{e357fccd-a995-4576-b01f-234630154e96}" },
+        { HKEY_CLASSES_ROOT, L"SystemFileAssociations\\.dng\\ShellEx\\{e357fccd-a995-4576-b01f-234630154e96}" },
+        { HKEY_CLASSES_ROOT, L"SystemFileAssociations\\image\\ShellEx\\{e357fccd-a995-4576-b01f-234630154e96}" },   // ponytail: DNG's perceived type is always image
+    };
+    for (auto& w : where)
+    {
+        wchar_t clsid[64]; DWORD cb = sizeof(clsid); CLSID handler;
+        if (RegGetValueW(w.root, w.key, NULL, RRF_RT_REG_SZ, NULL, clsid, &cb) != ERROR_SUCCESS || FAILED(CLSIDFromString(clsid, &handler)) ||
+            handler == CLSID_ZrawThumb) continue;
+        LARGE_INTEGER zero = {};
+        s->Seek(zero, STREAM_SEEK_SET, NULL);
+        IInitializeWithStream* iws = NULL; IThumbnailProvider* tp = NULL;
+        HRESULT hr;
+        if (SUCCEEDED(hr = CoCreateInstance(handler, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&iws))) &&
+            SUCCEEDED(hr = iws->Initialize(s, STGM_READ)) && SUCCEEDED(hr = iws->QueryInterface(IID_PPV_ARGS(&tp))))
+            hr = tp->GetThumbnail(cx, out, alpha);
+        if (tp) tp->Release();
+        if (iws) iws->Release();
+        return hr;
+    }
+    return E_FAIL;
 }
 
 // ---------------------------------------------------------------- COM classes
@@ -483,6 +645,14 @@ public:
         {
             DWORD t0 = GetTickCount();
             StreamSource src(stream);
+            BYTE magic[4] = {};
+            if (src.Read(0, magic, 4) && (!memcmp(magic, "II*", 4) || !memcmp(magic, "MM\0*", 4)))   // a TIFF: .dng
+            {
+                *out = RenderDng(src, cx);
+                HRESULT hr = *out ? S_OK : DelegateDng(stream, cx, out, alpha);
+                Log(L"GetThumbnail DNG cx=%u -> hr=0x%x in %lu ms", cx, hr, GetTickCount() - t0);
+                return hr;
+            }
             std::vector<BYTE> moov;
             std::vector<Track> tracks;
             bool parsed = Tracks(src, moov, tracks);
@@ -495,7 +665,12 @@ public:
                     Log(L"GetThumbnail ZRAW cx=%u -> %s in %lu ms", cx, *out ? L"ok" : L"failed", GetTickCount() - t0);
                     return *out ? S_OK : E_FAIL;
                 }
-            HRESULT hr = Delegate(stream, cx, out);
+                else if (t.cfhd && (*out = RenderCineform(src, t, cx)) != NULL)
+                {
+                    Log(L"GetThumbnail CineForm RAW cx=%u -> ok in %lu ms", cx, GetTickCount() - t0);
+                    return S_OK;
+                }
+            HRESULT hr = DelegateOrProxy(stream, cx, out, ZcamProres(moov, tracks));
             Log(L"GetThumbnail other cx=%u -> hr=0x%x in %lu ms", cx, hr, GetTickCount() - t0);
             return hr;
         }
@@ -632,7 +807,18 @@ public:
                     caption = buf;
                     break;
                 }
-            if (!zraw) Delegate(stream, 1920, &bmp);
+                else if (t.cfhd)
+                {
+                    FrameInfo fi;
+                    if (!(bmp = RenderCineform(src, t, 1920, &fi))) continue;
+                    zraw = true;
+                    wchar_t buf[200];
+                    StringCchPrintfW(buf, ARRAYSIZE(buf), L"CineForm RAW  ·  %d × %d  ·  %d-bit  ·  frame %u of %u",
+                                     fi.width, fi.height, fi.bits, fi.index + 1, fi.count);
+                    caption = buf;
+                    break;
+                }
+            if (!zraw) DelegateOrProxy(stream, 1920, &bmp, ZcamProres(moov, tracks));
             Log(L"DoPreview %s -> %s in %lu ms", zraw ? L"ZRAW" : L"other", bmp ? L"ok" : L"failed", GetTickCount() - t0);
         }
         catch (...) { if (bmp) { DeleteObject(bmp); bmp = NULL; } }

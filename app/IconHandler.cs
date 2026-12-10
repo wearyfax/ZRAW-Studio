@@ -1,7 +1,9 @@
 // Explorer add-on installer: registers ZrawIcon.dll (an embedded resource of this exe) for the
 // current user.
 using System;
+using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using Microsoft.Win32;
@@ -22,8 +24,10 @@ static class IconHandler
         { "{CDB31174-80BF-4A2F-9BCB-BA05B0F22683}", @"Software\Classes\SystemFileAssociations\.zraw\ShellEx\IconHandler", "ZRAW Studio icon handler" },
         { "{D2B1645E-FE53-419C-A57A-CB81336F8A26}", @"Software\Classes\.zraw\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}", "ZRAW Studio thumbnail handler" },
         { "{0C3C2943-9325-417B-BB2A-C8500E5E0DA3}", @"Software\Classes\.zraw\ShellEx\{8895b1c6-b41f-4c1c-a562-0d564250836f}", "ZRAW Studio preview handler" },
+        // CinemaDNG frames. Optional: another program's .dng handler is left alone, and the other .dng files go to Windows' own decoder
+        { "{D2B1645E-FE53-419C-A57A-CB81336F8A26}", @"Software\Classes\.dng\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}", "ZRAW Studio thumbnail handler" },
     };
-    const int Preview = 2;
+    const int Preview = 2, Dng = 6;
     const string PrevHostAppId = "{6d2b5079-2f0b-48dd-ab7f-97cec514d30b}";   // Windows' prevhost.exe surrogate
     const string PreviewList = @"Software\Microsoft\Windows\CurrentVersion\PreviewHandlers";
     const string OldThumbSlot = @"Software\Classes\SystemFileAssociations\.mov\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}"; // the thumbnail slot older builds used
@@ -38,6 +42,17 @@ static class IconHandler
     }
     static bool Ours(int i) { return Handlers[i, 0].Equals(Slot(i), StringComparison.OrdinalIgnoreCase); }
 
+    // Windows' thumbnail and preview hosts keep the DLL they loaded first until they exit, so a new build (or a removal)
+    // would not take effect until sign-out. They are surrogates Windows starts again on demand; Explorer is left alone.
+    static void RestartHosts()
+    {
+        foreach (var name in new[] { "dllhost", "prevhost" })
+            foreach (var p in Process.GetProcessesByName(name))
+                try { if (p.Modules.Cast<ProcessModule>().Any(m => m.FileName.StartsWith(Dir + @"\", StringComparison.OrdinalIgnoreCase))) { p.Kill(); p.WaitForExit(2000); } }   // gone before Cleanup deletes the old DLL
+                catch { }   // another user's or an elevated host: not ours to stop
+                finally { p.Dispose(); }
+    }
+
     static void RemoveOldThumbSlot()
     {
         bool ours;
@@ -45,22 +60,40 @@ static class IconHandler
         if (ours) Registry.CurrentUser.DeleteSubKeyTree(OldThumbSlot, false);
     }
 
-    public static bool Installed { get { for (int i = 0; i < Handlers.GetLength(0); i++) if (!Ours(i)) return false; return true; } }
+    public static bool Installed { get { for (int i = 0; i < Handlers.GetLength(0); i++) if (i != Dng && !Ours(i)) return false; return true; } }
 
-    public static void Install(Action<string> log)
+    // This exe's add-on and where it goes
+    static string Embedded(out byte[] dll)
     {
-        for (int i = 0; i < Handlers.GetLength(0); i++)
-            if (!string.IsNullOrEmpty(Slot(i)) && !Ours(i)) { log(L.F("ERROR: another handler ({0}) is already registered at HKCU\\{1}. ZRAW Studio does not replace it, so the thumbnail engine was not installed.", Slot(i), Handlers[i, 1])); return; }
-        byte[] dll;
         using (var rs = typeof(IconHandler).Assembly.GetManifestResourceStream("ZrawIcon.dll"))
         using (var ms = new MemoryStream()) { rs.CopyTo(ms); dll = ms.ToArray(); }
-        string hash;
-        using (var sha = SHA1.Create()) hash = BitConverter.ToString(sha.ComputeHash(dll), 0, 4).Replace("-", "");
-        string path = Path.Combine(Dir, "ZrawIcon-" + hash + ".dll");
+        using (var sha = SHA1.Create()) return Path.Combine(Dir, "ZrawIcon-" + BitConverter.ToString(sha.ComputeHash(dll), 0, 4).Replace("-", "") + ".dll");
+    }
+
+    // Installed, but by another build of ZRAW Studio
+    public static bool Outdated
+    {
+        get
+        {
+            if (!Installed) return false;
+            byte[] dll;
+            using (var k = Registry.CurrentUser.OpenSubKey(@"Software\Classes\CLSID\" + Handlers[1, 0] + @"\InprocServer32"))
+                return k == null || !Embedded(out dll).Equals(k.GetValue("") as string, StringComparison.OrdinalIgnoreCase);
+        }
+    }
+
+    // update: replacing an older build, so only one line goes to the log
+    public static void Install(Action<string> log, bool update = false)
+    {
+        for (int i = 0; i < Handlers.GetLength(0); i++)
+            if (i != Dng && !string.IsNullOrEmpty(Slot(i)) && !Ours(i)) { log(L.F("ERROR: another handler ({0}) is already registered at HKCU\\{1}. ZRAW Studio does not replace it, so the thumbnail engine was not installed.", Slot(i), Handlers[i, 1])); return; }
+        byte[] dll;
+        string path = Embedded(out dll);
         Directory.CreateDirectory(Dir);
         if (!File.Exists(path)) File.WriteAllBytes(path, dll);
         for (int i = 0; i < Handlers.GetLength(0); i++)
         {
+            if (i == Dng && !string.IsNullOrEmpty(Slot(i)) && !Ours(i)) continue;
             string cls = @"Software\Classes\CLSID\" + Handlers[i, 0];
             using (var k = Registry.CurrentUser.CreateSubKey(cls))
             {
@@ -72,9 +105,11 @@ static class IconHandler
         }
         using (var k = Registry.CurrentUser.CreateSubKey(PreviewList)) k.SetValue(Handlers[Preview, 0], Handlers[Preview, 2]);
         RemoveOldThumbSlot();
+        RestartHosts();
         Cleanup(path, log);
         Refresh();
-        log(L.F("Installed: Explorer shows ZRAW clips with their own icon, thumbnail and Preview pane image ({0})", path));
+        if (update) { log(L.T("Updated the thumbnail engine to this version.")); return; }
+        log(L.F("Installed: Explorer shows ZRAW, CineForm RAW and CinemaDNG with a thumbnail (ProRes clips use their proxy), and ZRAW clips with their own icon ({0})", path));
         log(L.T("If a window still shows old icons, press F5 in it or restart Explorer."));
     }
 
@@ -87,6 +122,7 @@ static class IconHandler
         }
         using (var k = Registry.CurrentUser.OpenSubKey(PreviewList, true)) if (k != null) k.DeleteValue(Handlers[Preview, 0], false);
         RemoveOldThumbSlot();
+        RestartHosts();
         Refresh();
         Cleanup(null, log);
         log(L.T("Removed: .MOV files show their normal icon, thumbnail and preview again."));

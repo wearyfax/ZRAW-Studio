@@ -281,6 +281,8 @@ inline bool IsRecorderDng(const std::filesystem::path& p)
     return dngseq_detail::ReadWhole(p, head) && t.parse(head.data(), head.size() - 16) && !t.text(305).compare(0, 7, "dsp_dng");
 }
 
+inline bool ReadDngClip(const dngseq_detail::Tiff& t, DngSeq& out, std::string& err);
+
 // The folder's recorder DNGs, in frame order, and the clip-level values from the first one. False (err
 // set) when the folder holds none, or more than one clip's frames.
 inline bool OpenDngSequence(const std::filesystem::path& dir, DngSeq& out, std::string& err)
@@ -317,6 +319,13 @@ inline bool OpenDngSequence(const std::filesystem::path& dir, DngSeq& out, std::
     std::vector<uint8_t> data;
     Tiff t;
     if (!ReadWhole(out.files[0], data) || !t.parse(data.data(), data.size() - 16)) { err = "cannot read " + out.files[0].filename().string(); return false; }
+    return ReadDngClip(t, out, err);
+}
+
+// The clip-level values of a recorder DNG's IFD (one frame is enough). False when it isn't the recorder's.
+inline bool ReadDngClip(const dngseq_detail::Tiff& t, DngSeq& out, std::string& err)
+{
+    using namespace dngseq_detail;
     if (t.text(305).compare(0, 7, "dsp_dng")) { err = "not from the Z CAM CinemaDNG recorder"; return false; }
     out.width = (uint32_t)t.num(256);
     out.height = (uint32_t)t.num(257);

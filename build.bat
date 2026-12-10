@@ -26,13 +26,13 @@ rem Engine: converter, preview library and mpv plugin
 set FLAGS=/nologo /O2 /EHsc /MT /std:c++17 /arch:AVX2 /W3 /D_CRT_SECURE_NO_WARNINGS /wd4267 /wd4244 /wd4018 /wd4996 /Ithird_party /Ithird_party\mpv\include /I%CF%\Common /Foobj\
 cl %FLAGS% engine\main.cpp obj\cineform.lib advapi32.lib /Fe:bin\zrawdng.exe || exit /b 1
 cl %FLAGS% /LD engine\zrawcore.cpp obj\cineform.lib advapi32.lib /Fe:bin\zrawcore.dll /link /IMPLIB:obj\zrawcore.lib || exit /b 1
-cl %FLAGS% /LD engine\mpv_plugin.cpp /Fe:bin\zraw.dll /link /IMPLIB:obj\zraw.lib || exit /b 1
+cl %FLAGS% /LD engine\mpv_plugin.cpp obj\cineform.lib advapi32.lib /Fe:bin\zraw.dll /link /IMPLIB:obj\zraw.lib || exit /b 1
 rem zrawdng play needs libmpv-2.dll next to it; ZRAW Studio itself does not
 if exist third_party\mpv\libmpv-2.dll copy /y third_party\mpv\libmpv-2.dll bin\ >nul
 
-rem Explorer add-on (icons, thumbnails and the preview pane for ZRAW clips)
+rem Explorer add-on (icons for ZRAW clips; thumbnails and the preview pane for ZRAW and CineForm RAW clips)
 rc /nologo /fo obj\ZrawIcon.res explorer\ZrawIcon.rc || exit /b 1
-cl /nologo /O2 /MT /LD /W3 /EHsc /std:c++17 /utf-8 /Foobj\ explorer\ZrawIcon.cpp obj\ZrawIcon.res /link /DEF:explorer\ZrawIcon.def /OUT:obj\ZrawIcon.dll /IMPLIB:obj\ZrawIcon.lib || exit /b 1
+cl /nologo /O2 /MT /LD /W3 /EHsc /std:c++17 /utf-8 /D_CRT_SECURE_NO_WARNINGS /I%CF%\Common /Foobj\ explorer\ZrawIcon.cpp obj\ZrawIcon.res obj\cineform.lib /link /DEF:explorer\ZrawIcon.def /OUT:obj\ZrawIcon.dll /IMPLIB:obj\ZrawIcon.lib || exit /b 1
 
 rem ReaLTaiizor 3.8.2.1 (MIT), the UI controls, from NuGet
 if not exist obj\ReaLTaiizor.dll (
