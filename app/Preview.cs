@@ -39,7 +39,9 @@ public class PreviewForm : MetroForm
                 log(L.F("{0} is HEVC ZRAW: install mpv and the ZRAW plugin (Player tab) to play it.", Path.GetFileName(path)));
                 return;
             }
-            if (info.Cineform || info.Dng) { new PreviewForm(path, info.Frames, info.Fps).Show(owner); return; }   // the ZRAW plugin reads neither CineForm RAW nor DNG folders
+            // CineForm RAW needs this version of the plugin (older ones leave it to mpv, which shows it green); it doesn't read DNG folders
+            if (info.Cineform && mpv && Mpv.PluginState() == true && Mpv.Play(new[] { path }, log)) return;
+            if (info.Cineform || info.Dng) { new PreviewForm(path, info.Frames, info.Fps).Show(owner); return; }
             if (mpv && (!info.TrueRaw || Mpv.PluginState() != null) && Mpv.Play(new[] { path }, log)) return;
             if (mpv && info.TrueRaw) log(L.T("The ZRAW plugin for mpv is not installed (Player tab), so this RAW clip opens in ZRAW Studio's preview."));
             if (info.TrueRaw) new PreviewForm(path, info.Frames, info.Fps).Show(owner);

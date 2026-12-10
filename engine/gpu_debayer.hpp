@@ -17,6 +17,7 @@
 // camera-to-sRGB matrix, exposure, sRGB curve. The matrix, exposure and white-balance trims are shader
 // parameters, so changing them needs no re-decoding.
 #pragma once
+#include <algorithm>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -30,8 +31,11 @@ inline void PackFullResFrame(const ZrawFrame& f, const uint16_t* cfa, uint8_t* o
     const int down = f.bits() > 12 ? f.bits() - 12 : 0;
     if (down) { uint16_t* o = (uint16_t*)out; for (size_t i = 0; i < n; ++i) o[i] = (uint16_t)(cfa[i] >> down); }
     else memcpy(out, cfa, n * 2);
-    auto clamp16 = [](uint32_t v) { return (uint16_t)(v > 65535 ? 65535 : v); };
-    const uint16_t meta[9] = {clamp16(f.awb_r), clamp16(f.awb_g), clamp16(f.awb_b), (uint16_t)(f.bits() - down),
+    // The shader only uses the gains' ratios, so all three are scaled to fit 16 bits (CineForm's are 1/65536 units)
+    uint32_t awb[3] = {f.awb_r, f.awb_g, f.awb_b};
+    const uint32_t big = std::max({awb[0], awb[1], awb[2]});
+    if (big > 65535) for (auto& v : awb) v = (uint32_t)((uint64_t)v * 65535 / big);
+    const uint16_t meta[9] = {(uint16_t)awb[0], (uint16_t)awb[1], (uint16_t)awb[2], (uint16_t)(f.bits() - down),
                               (uint16_t)(f.black[0] >> down), (uint16_t)(f.black[1] >> down), (uint16_t)(f.black[2] >> down), (uint16_t)(f.black[3] >> down),
                               (uint16_t)f.cfa_phase()};
     uint16_t* row0 = (uint16_t*)out;

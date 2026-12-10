@@ -87,7 +87,12 @@ inline std::vector<uint32_t> BuildDefectMap(const ZrawClip& clip)
     std::vector<uint8_t> data;
     ZrawFrame f0;
     std::string err;
-    if (clip.Read(0, data) && ParseZrawFrame(data.data(), data.size() - 16, f0, err)) AddCameraDefects(f0, clip.width, clip.height, map);
+    if (auto cf = clip.Cineform())   // CineForm RAW keeps the same list in its first sample's BADP item
+    {
+        for (uint32_t yx : cf->bad_pixels)
+            if ((int)(yx & 0xFFFF) < clip.width && (int)(yx >> 16) < clip.height) map.push_back((yx >> 16) * (uint32_t)clip.width + (yx & 0xFFFF));
+    }
+    else if (clip.Read(0, data) && ParseZrawFrame(data.data(), data.size() - 16, f0, err)) AddCameraDefects(f0, clip.width, clip.height, map);
     std::sort(map.begin(), map.end());
     map.erase(std::unique(map.begin(), map.end()), map.end());
     return map;

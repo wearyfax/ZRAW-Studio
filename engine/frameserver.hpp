@@ -111,7 +111,9 @@ public:
         : clip_(clip), full_(s.full_res && FullResSupported(clip.bits))
     {
         std::string err;
-        first_ok_ = clip.Read(0, first_data_) && ParseZrawFrame(first_data_.data(), first_data_.size() - 16, first_, err);
+        std::vector<uint16_t> cfa;
+        first_ok_ = clip.Cineform() ? clip.Decode(0, first_data_, first_, cfa, err)
+                                    : clip.Read(0, first_data_) && ParseZrawFrame(first_data_.data(), first_data_.size() - 16, first_, err);
         set_matrix(s.matrix);
         look_ = std::make_shared<PreviewLook>(s, matrix_);
         // About 400 MB of cache: 24 frames ahead at half resolution, 16 at 4K (16.6 MB a frame)

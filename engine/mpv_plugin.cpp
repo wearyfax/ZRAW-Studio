@@ -1,5 +1,6 @@
 // zraw.dll: an mpv C plugin that plays ZRAW clips in a regular mpv. It handles true RAW (Z CAM
-// firmware before 0.94) and HEVC ZRAW (later firmware; E2 1.0.9 names them .ZRAW, see hevczraw.hpp).
+// firmware before 0.94), HEVC ZRAW (later firmware; E2 1.0.9 names them .ZRAW, see hevczraw.hpp) and
+// CineForm RAW (cineform.hpp), which mpv would otherwise decode without white balance or color.
 // Install by copying zraw.dll into mpv's scripts folder (%APPDATA%\mpv\scripts). Needs an mpv built
 // with C plugin support, and vo=gpu-next for the 4K preview.
 //
@@ -160,7 +161,8 @@ namespace
         if (_wcsicmp(p.extension().c_str(), L".mov") == 0 || _wcsicmp(p.extension().c_str(), L".zraw") == 0)
         {
             MovZraw z;
-            if (ParseZrawMov(p, z, err) && z.version == 0x12EA78D2)
+            const bool zraw = ParseZrawMov(p, z, err);
+            if (!zraw || z.version == 0x12EA78D2)   // Bayer ZRAW, or maybe CineForm RAW
             {
                 src = std::make_shared<PreviewSource>();
                 src->clip = std::make_unique<ZrawClip>();
@@ -206,7 +208,8 @@ namespace
         set_local("demuxer-rawvideo-h", std::to_string(server.Height()));
         set_local("demuxer-rawvideo-fps", fps);
         set_local("deband", "no");   // would smooth the raw mosaic before our shader sees it
-        set_local("force-media-title", p.filename().u8string() + " (ZRAW)");
+        const char* kind = src->clip->Cineform() ? "CineForm RAW" : "ZRAW";
+        set_local("force-media-title", p.filename().u8string() + " (" + kind + ")");
         set_local_list("audio-files", {path}, false);
         if (server.FullRes())
         {
