@@ -671,6 +671,7 @@ static class ZrawCore
     [StructLayout(LayoutKind.Sequential)] struct PreviewSettings { public double Exposure, WbRed, WbBlue; public int FullRes, Matrix; }   // zr_preview_settings
     [DllImport("zrawcore.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] static extern int zr_render_frame(string path, int frame, ref PreviewSettings settings, byte[] rgb, long size);
     [DllImport("zrawcore.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] static extern int zr_clip_data_bits(string path, out int bits);
+    [DllImport("zrawcore.dll", CallingConvention = CallingConvention.Cdecl, CharSet = CharSet.Unicode)] static extern int zr_clip_rotation(string path, out int degrees);
     [DllImport("zrawcore.dll", CallingConvention = CallingConvention.Cdecl)] static extern IntPtr zr_last_error();
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern IntPtr LoadLibrary(string path);
     static readonly object gate = new object();
@@ -727,6 +728,9 @@ static class ZrawCore
         var bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.WriteOnly, bmp.PixelFormat);
         for (int y = 0; y < h; y++) Marshal.Copy(rgb, y * w * 3, bd.Scan0 + y * bd.Stride, w * 3);
         bmp.UnlockBits(bd);
+        int deg;   // a vertical clip, upright
+        if (zr_clip_rotation(path, out deg) == 0 && deg != 0)
+            bmp.RotateFlip(deg == 90 ? RotateFlipType.Rotate90FlipNone : deg == 180 ? RotateFlipType.Rotate180FlipNone : RotateFlipType.Rotate270FlipNone);
         return bmp;
     }
 

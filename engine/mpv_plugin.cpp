@@ -289,6 +289,7 @@ namespace
         const char* kind = src->clip->Cineform() ? "CineForm RAW" : "ZRAW";
         set_local("force-media-title", p.filename().u8string() + " (" + kind + ")");
         set_local_list("audio-files", {path}, false);
+        if (src->clip->rotation) set_local("video-rotate", std::to_string(src->clip->rotation));   // a vertical clip, upright
         if (server.FullRes())
         {
             set_local_list("glsl-shaders", {g_shader.u8string()}, true);   // after any shaders mpv already has configured

@@ -153,7 +153,7 @@ inline void SetDngTags(tinydngwriter::DNGImage& img, const ZrawFrame& f, uint32_
     img.SetPhotometric(tinydngwriter::PHOTOMETRIC_CFA);
     img.SetXResolution(300.0);
     img.SetYResolution(300.0);
-    img.SetOrientation(tinydngwriter::ORIENTATION_TOPLEFT);
+    img.SetOrientation(!exact && stamp && stamp->shot ? stamp->shot->orientation : tinydngwriter::ORIENTATION_TOPLEFT);   // a vertical clip's rotation
     img.SetResolutionUnit(tinydngwriter::RESUNIT_NONE);
     // zraw-parser's description in --zraw-parser-exact files, so they stay byte-identical; ours otherwise
     img.SetImageDescription(exact ? "[Storyboard Creativity] ZRAW -> DNG converter generated image." : "[ZRAW STUDIO] ZRAW -> DNG converter generated image");

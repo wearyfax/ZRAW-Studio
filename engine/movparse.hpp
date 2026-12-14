@@ -194,6 +194,51 @@ inline std::vector<std::pair<std::string, std::string>> ReadClipMeta(const std::
     return out;
 }
 
+// Clockwise degrees (0, 90, 180, 270) that turn a track's frames upright, from the 36-byte display matrix
+// in its tkhd (big-endian 16.16 a, b, u, c, d, v, x, y, w). The camera sets it for Vertical CW / CCW: b = -1,
+// c = 1 is ffprobe's "rotation 90", shown turned 90 degrees counterclockwise, so 270 here. 0 for any other matrix.
+inline int MatrixRotation(const uint8_t* m)
+{
+    using movparse_detail::be32;
+    const int32_t a = (int32_t)be32(m), b = (int32_t)be32(m + 4), c = (int32_t)be32(m + 12), d = (int32_t)be32(m + 16);
+    if (!a && !d && b < 0 && c > 0) return 270;
+    if (!a && !d && b > 0 && c < 0) return 90;
+    if (!b && !c && a < 0 && d < 0) return 180;
+    return 0;
+}
+
+// The matrix inside a tkhd atom's payload (after version 0's 40 bytes or version 1's 52); 0 when it's too short
+inline int TkhdRotation(const uint8_t* p, size_t n)
+{
+    const size_t at = n && p[0] == 1 ? 52 : 40;
+    return n >= at + 36 ? MatrixRotation(p + at) : 0;
+}
+
+// The first video track's rotation (MatrixRotation), 0 when the clip has none or can't be read
+inline int ReadRotation(const std::filesystem::path& path)
+{
+    using namespace movparse_detail;
+    std::vector<uint8_t> moov;
+    std::string err;
+    if (!LoadMoov(path, moov, err)) return 0;
+    for (auto& trak : children(moov.data(), moov.size()))
+    {
+        if (memcmp(trak.type, "trak", 4)) continue;
+        auto t = children(trak.body, trak.size);
+        const Atom *tkhd = find(t, "tkhd"), *mdia = find(t, "mdia");
+        if (!tkhd || !mdia) continue;
+        auto md = children(mdia->body, mdia->size);
+        const Atom* hdlr = find(md, "hdlr");
+        if (hdlr && hdlr->size >= 12 && !memcmp(hdlr->body + 8, "vide", 4)) return TkhdRotation(tkhd->body, tkhd->size);
+    }
+    return 0;
+}
+
+// TIFF / DNG Orientation (tag 274) for a clockwise rotation, and back: 0 -> 1, 90 -> 6, 180 -> 3, 270 -> 8,
+// the values the camera's CinemaDNG recorder writes
+inline uint16_t DngOrientation(int cw) { return cw == 90 ? 6 : cw == 180 ? 3 : cw == 270 ? 8 : 1; }
+inline int OrientationRotation(int orientation) { return orientation == 6 ? 90 : orientation == 3 ? 180 : orientation == 8 ? 270 : 0; }
+
 // The clip's start timecode, from its QuickTime timecode track ('tmcd'): the frame count in its one
 // sample, the timecode's frame base (24 for 23.976 footage), whether it is drop-frame, and the reel
 // name from the sample description. Z CAM records one per clip; video frame i is start + i.
@@ -268,7 +313,8 @@ inline void TimecodeBytes(const ClipTimecode& tc, uint32_t frame, uint8_t out[8]
 // How the clip was shot, from its metadata, for reference in the DNGs: lens name, focal length,
 // f-number and focus distance (only with an electronic lens), ISO and shutter. Z CAM records these
 // once per clip, so every frame gets the same values; 0 or empty means not recorded.
-struct ClipShot { std::string lens, model; double focal_mm = 0, fnumber = 0, focus_mm = 0; uint32_t iso = 0, shutter_num = 0, shutter_den = 0; };
+// orientation: the DNG Orientation for the clip's display matrix (DngOrientation), 1 when it isn't rotated.
+struct ClipShot { std::string lens, model; double focal_mm = 0, fnumber = 0, focus_mm = 0; uint32_t iso = 0, shutter_num = 0, shutter_den = 0; uint16_t orientation = 1; };
 
 // The DNG's UniqueCameraModel: "Z CAM " and the clip's model, "Z CAM E2" when the clip doesn't say
 inline std::string DngCameraModel(const ClipShot* s)
@@ -280,6 +326,7 @@ inline std::string DngCameraModel(const ClipShot* s)
 inline ClipShot ReadClipShot(const std::filesystem::path& path, uint32_t fps_num, uint32_t fps_den)
 {
     ClipShot s;
+    s.orientation = DngOrientation(ReadRotation(path));
     double angle = 0;
     for (auto& kv : ReadClipMeta(path))
     {

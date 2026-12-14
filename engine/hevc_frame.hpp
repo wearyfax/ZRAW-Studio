@@ -85,7 +85,7 @@ namespace hevc_frame_detail
 }
 
 // Decodes `frame` and writes it as top-down 8-bit RGB (3 bytes per pixel, out_w * 3 per row), scaled
-// to out_w x out_h. Any thread; initializes COM and Media Foundation for the call.
+// to out_w x out_h, as stored: a vertical clip comes out on its side, like the raw clips' frames. Any thread; initializes COM and Media Foundation for the call.
 inline bool RenderHevcZrawFrame(HevcZraw& z, int frame, int out_w, int out_h, uint8_t* rgb, std::string& err)
 {
     using namespace hevc_frame_detail;
@@ -104,6 +104,8 @@ inline bool RenderHevcZrawFrame(HevcZraw& z, int frame, int out_w, int out_h, ui
         Ptr<IMFSourceReader> reader;
         Ptr<IMFMediaType> type;
         const DWORD video = (DWORD)MF_SOURCE_READER_FIRST_VIDEO_STREAM;
+        UINT32 rot = 0;
+        int dec_w = out_w, dec_h = out_h;   // the picture Media Foundation delivers
         if (FAILED(hr = MFCreateMFByteStreamOnStream(stream, &bytes))) { err = "MFCreateMFByteStreamOnStream failed"; goto done; }
         if (SUCCEEDED(bytes->QueryInterface(IID_PPV_ARGS(&battr)))) battr->SetString(MF_BYTESTREAM_CONTENT_TYPE, L"video/quicktime");
         MFCreateAttributes(&attr, 1);
@@ -118,7 +120,16 @@ inline bool RenderHevcZrawFrame(HevcZraw& z, int frame, int out_w, int out_h, ui
         MFCreateMediaType(&type);
         type->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
         type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
-        MFSetAttributeSize(type, MF_MT_FRAME_SIZE, (UINT32)out_w, (UINT32)out_h);
+        // The video processor turns a vertical clip upright (its tkhd matrix, MF_MT_VIDEO_ROTATION, which it applies
+        // clockwise), so it is asked for the turned size and each pixel goes back where it is stored
+        {
+            Ptr<IMFMediaType> native;
+            if (SUCCEEDED(reader->GetNativeMediaType(video, 0, &native)) && FAILED(native->GetUINT32(MF_MT_VIDEO_ROTATION, &rot))) rot = 0;
+        }
+        if (rot != 90 && rot != 180 && rot != 270) rot = 0;
+        dec_w = rot == 90 || rot == 270 ? out_h : out_w;
+        dec_h = rot == 90 || rot == 270 ? out_w : out_h;
+        MFSetAttributeSize(type, MF_MT_FRAME_SIZE, (UINT32)dec_w, (UINT32)dec_h);
         if (FAILED(hr = reader->SetCurrentMediaType(video, nullptr, type))) { err = "Windows has no HEVC decoder for this clip (is the HEVC Video Extension installed?)"; goto done; }
 
         // Frame n starts at n / fps; seeking lands on the keyframe before it, then decode forward
@@ -148,13 +159,19 @@ inline bool RenderHevcZrawFrame(HevcZraw& z, int frame, int out_w, int out_h, ui
             {
                 if (FAILED(buf->Lock(&raw, nullptr, &len)) || len < (DWORD)out_w * 4 * out_h) { err = "short picture"; break; }
                 line0 = raw;
-                pitch = out_w * 4;   // assumes the default top-down stride when there is no 2D buffer
+                pitch = dec_w * 4;   // assumes the default top-down stride when there is no 2D buffer
             }
-            for (int y = 0; y < out_h; ++y)
+            for (int y = 0; y < dec_h; ++y)
             {
                 const BYTE* s = line0 + (ptrdiff_t)pitch * y;
-                uint8_t* d = rgb + (size_t)y * out_w * 3;
-                for (int x = 0; x < out_w; ++x) { d[3 * x] = s[4 * x + 2]; d[3 * x + 1] = s[4 * x + 1]; d[3 * x + 2] = s[4 * x]; }
+                for (int x = 0; x < dec_w; ++x)
+                {
+                    // Upright (x, y) back to stored: turned counterclockwise by rot (checked on an E2 Vertical CCW clip)
+                    const int sx = rot == 270 ? dec_h - 1 - y : rot == 180 ? dec_w - 1 - x : rot == 90 ? y : x;
+                    const int sy = rot == 270 ? x : rot == 180 ? dec_h - 1 - y : rot == 90 ? dec_w - 1 - x : y;
+                    uint8_t* d = rgb + ((size_t)sy * out_w + sx) * 3;
+                    d[0] = s[4 * x + 2]; d[1] = s[4 * x + 1]; d[2] = s[4 * x];
+                }
             }
             if (locked2d) b2->Unlock2D(); else buf->Unlock();
             ok = true;

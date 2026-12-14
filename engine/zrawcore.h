@@ -52,6 +52,10 @@ ZRAWCORE_API int zr_clip_info_get(const wchar_t* path, zr_clip_info* out);
  * 50 ms for UHD). */
 ZRAWCORE_API int zr_clip_data_bits(const wchar_t* path, int32_t* out);
 
+/* Clockwise degrees (0, 90, 180, 270) that show the clip upright: a vertical clip's display matrix, or a
+ * recorder DNG's Orientation. zr_render_frame's pictures are not rotated. */
+ZRAWCORE_API int zr_clip_rotation(const wchar_t* path, int32_t* degrees);
+
 /* Half-resolution rgb24 preview of one frame, rows top to bottom, (width/2) * 3 bytes per row.
  * `rgb` must hold (width/2) * (height/2) * 3 bytes. `settings` may be NULL for the recorded look. */
 ZRAWCORE_API int zr_render_frame(const wchar_t* path, int32_t frame, const zr_preview_settings* settings, uint8_t* rgb, int64_t rgb_size);

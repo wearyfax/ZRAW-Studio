@@ -843,7 +843,7 @@ namespace lossy
         w.shorts(259, {7});                                  // JPEG
         w.shorts(262, {32803});                              // CFA
         w.ascii(270, "[ZRAW STUDIO] ZRAW -> DNG converter generated image");
-        w.shorts(274, {1});
+        w.shorts(274, {(uint16_t)(o.shot ? o.shot->orientation : 1)});   // Orientation: a vertical clip's rotation
         w.shorts(277, {1});
         w.rationals(282, false, {300.0});
         w.rationals(283, false, {300.0});

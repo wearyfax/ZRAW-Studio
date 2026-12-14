@@ -185,6 +185,7 @@ public:
             ",audio-file=" + quoted(path.u8string()) +
             ",force-media-title=" + quoted(path.filename().u8string() + " (ZRAW preview)");
         if (start_frame > 0) opts += ",start=" + std::to_string(start_frame / src->clip->fps);
+        if (src->clip->rotation) opts += ",video-rotate=" + std::to_string(src->clip->rotation);   // a vertical clip, upright
         if (src->server->FullRes())
         {
             // The debayer shader plus its live parameters

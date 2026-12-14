@@ -124,6 +124,16 @@ try
 }
 catch (...) { return fail_exception(); }
 
+ZRAWCORE_API int zr_clip_rotation(const wchar_t* path, int32_t* degrees)
+try
+{
+    if (!path || !degrees) return fail("null argument");
+    DngSeq seq;
+    *degrees = open_dng(path, seq) ? OrientationRotation(seq.shot.orientation) : ReadRotation(path);
+    return 0;
+}
+catch (...) { return fail_exception(); }
+
 ZRAWCORE_API int zr_render_frame(const wchar_t* path, int32_t frame, const zr_preview_settings* settings, uint8_t* rgb, int64_t rgb_size)
 try
 {

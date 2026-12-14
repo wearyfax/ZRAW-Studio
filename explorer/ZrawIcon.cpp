@@ -122,7 +122,7 @@ static bool ReadMoov(Source& src, std::vector<BYTE>& moov)
 }
 
 struct Box { const BYTE* p = nullptr; size_t n = 0; };   // atom payload
-struct Track { bool zraw = false, cfhd = false, prores = false; Box stsz, stco, co64, stsc; };
+struct Track { bool zraw = false, cfhd = false, prores = false; int rotation = 0; Box stsz, stco, co64, stsc; };   // rotation: TkhdRotation
 
 // moov > trak > mdia > minf > stbl > (stsd, stsz, stco/co64, stsc). A real file nests four deep; the depth limit
 // keeps a crafted file of nested boxes from overflowing the stack inside explorer.exe, which no catch can stop.
@@ -146,6 +146,7 @@ static void Walk(const BYTE* b, size_t p, size_t end, std::vector<Track>& tracks
             if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "zraw", 4)) tr.zraw = true;
             else if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "CFHD", 4)) tr.cfhd = true;
             else if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "ap", 2)) tr.prores = true;   // apch apcn apcs apco ap4h ap4x
+            else if (!memcmp(t, "tkhd", 4)) tr.rotation = TkhdRotation(box.p, box.n);   // a vertical clip's display matrix
             else if (!memcmp(t, "stsz", 4)) tr.stsz = box;
             else if (!memcmp(t, "stco", 4)) tr.stco = box;
             else if (!memcmp(t, "co64", 4)) tr.co64 = box;
@@ -243,6 +244,27 @@ static HBITMAP Dib(int w, int h, void** bits)
     bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -h;   // top-down
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
     return CreateDIBSection(NULL, &bi, DIB_RGB_COLORS, bits, NULL, 0);
+}
+
+// The bitmap (a 32-bit top-down Dib) turned cw degrees clockwise, replacing it; as it is for 0 or when that fails
+static HBITMAP Rotate(HBITMAP src, int cw)
+{
+    DIBSECTION ds;
+    if (!src || !cw || GetObject(src, sizeof ds, &ds) != sizeof ds || ds.dsBm.bmBitsPixel != 32) return src;
+    const int w = ds.dsBm.bmWidth, h = ds.dsBm.bmHeight, ow = cw == 180 ? w : h, oh = cw == 180 ? h : w;
+    void* bits = NULL;
+    HBITMAP out = Dib(ow, oh, &bits);
+    if (!out) return src;
+    const UINT32* s = (const UINT32*)ds.dsBm.bmBits;
+    UINT32* d = (UINT32*)bits;
+    for (int y = 0; y < h; y++)
+        for (int x = 0; x < w; x++)
+        {
+            const int dx = cw == 90 ? h - 1 - y : cw == 180 ? w - 1 - x : y, dy = cw == 90 ? x : cw == 180 ? h - 1 - y : w - 1 - x;
+            d[(size_t)dy * ow + dx] = s[(size_t)y * w + x];
+        }
+    DeleteObject(src);
+    return out;
 }
 
 struct FrameInfo { int width = 0, height = 0, bits = 0; UINT32 index = 0, count = 0; bool hevc = false, cineform = false; };
@@ -506,7 +528,7 @@ static HBITMAP RenderDng(Source& src, UINT cx)
     std::string err;
     t = dngseq_detail::Tiff();
     if (!t.parse(data.data(), (size_t)src.size) || !ReadDngClip(t, seq, err) || !DecodeDngFrame(seq, data, f, cfa, err)) { Log(L"DNG failed: %S", err.c_str()); return NULL; }
-    return RenderCfa(f, cfa.data(), cx);
+    return Rotate(RenderCfa(f, cfa.data(), cx), OrientationRotation((int)t.num(274, 0, 1)));   // the recorder's Orientation
 }
 
 // Every DNG that isn't the Z CAM recorder's goes to the thumbnail handler Windows has for .dng (the Photo Thumbnail
@@ -662,11 +684,13 @@ public:
                 {
                     *out = RenderZraw(src, t, cx);
                     if (!*out) *out = RenderHevc(src, cx);   // not a RAW frame: HEVC ZRAW
+                    *out = Rotate(*out, t.rotation);
                     Log(L"GetThumbnail ZRAW cx=%u -> %s in %lu ms", cx, *out ? L"ok" : L"failed", GetTickCount() - t0);
                     return *out ? S_OK : E_FAIL;
                 }
                 else if (t.cfhd && (*out = RenderCineform(src, t, cx)) != NULL)
                 {
+                    *out = Rotate(*out, t.rotation);
                     Log(L"GetThumbnail CineForm RAW cx=%u -> ok in %lu ms", cx, GetTickCount() - t0);
                     return S_OK;
                 }
@@ -801,6 +825,7 @@ public:
                     FrameInfo fi;
                     bmp = RenderZraw(src, t, 1920, &fi);   // 1920 = one pixel per RGGB quad of a 4K frame
                     if (!bmp) bmp = RenderHevc(src, 1920, &fi);
+                    bmp = Rotate(bmp, t.rotation);
                     wchar_t buf[200];
                     StringCchPrintfW(buf, ARRAYSIZE(buf), L"ZRAW  ·  %d × %d  ·  %d-bit %s  ·  frame %u of %u",
                                      fi.width, fi.height, fi.bits, fi.hevc ? L"HEVC" : L"raw", fi.index + 1, fi.count);
@@ -811,6 +836,7 @@ public:
                 {
                     FrameInfo fi;
                     if (!(bmp = RenderCineform(src, t, 1920, &fi))) continue;
+                    bmp = Rotate(bmp, t.rotation);
                     zraw = true;
                     wchar_t buf[200];
                     StringCchPrintfW(buf, ARRAYSIZE(buf), L"CineForm RAW  ·  %d × %d  ·  %d-bit  ·  frame %u of %u",

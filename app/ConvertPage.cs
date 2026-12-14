@@ -1059,13 +1059,14 @@ static class FolderIcon
                         g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                         g.PixelOffsetMode = PixelOffsetMode.HighQuality;
                         g.Clear(Color.Transparent);
-                        int h = Math.Max(1, (int)Math.Round(s * (double)frame.Height / frame.Width)), y = (s - h) / 2;
-                        g.DrawImage(frame, new Rectangle(0, y, s, h));
-                        if (s >= 32) using (var pen = new Pen(Color.FromArgb(140, 0, 0, 0))) g.DrawRectangle(pen, 0, y, s - 1, h - 1);   // an edge on white backgrounds
+                        double k = Math.Min((double)s / frame.Width, (double)s / frame.Height);   // a vertical clip's frame gets bands at the sides
+                        int fw = Math.Max(1, (int)Math.Round(frame.Width * k)), h = Math.Max(1, (int)Math.Round(frame.Height * k)), x = (s - fw) / 2, y = (s - h) / 2;
+                        g.DrawImage(frame, new Rectangle(x, y, fw, h));
+                        if (s >= 32) using (var pen = new Pen(Color.FromArgb(140, 0, 0, 0))) g.DrawRectangle(pen, x, y, fw - 1, h - 1);   // an edge on white backgrounds
                         if (mark != null && s >= 32)
                         {
                             int b = (int)Math.Round(s * 0.30), inset = Math.Max(1, (int)Math.Round(s * 0.025));
-                            g.DrawImage(mark, new Rectangle(s - b - inset, y + h - b - inset, b, b));
+                            g.DrawImage(mark, new Rectangle(x + fw - b - inset, y + h - b - inset, b, b));
                         }
                     }
                     using (var png = new MemoryStream()) { bmp.Save(png, ImageFormat.Png); pngs.Add(png.ToArray()); }

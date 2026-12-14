@@ -26,6 +26,7 @@ public:
     int frames = 0;
     double fps = 0;
     int width = 0, height = 0, bits = 0;   // from the first frame's header
+    int rotation = 0;                      // clockwise degrees that show it upright (ReadRotation: a vertical clip's display matrix)
 
     ZrawClip() = default;
     ZrawClip(const ZrawClip&) = delete;
@@ -45,6 +46,7 @@ public:
         else if (track_.version != 0x12EA78D2) { err = "only true-RAW ZRAW (firmware before 0.94) is supported"; return false; }
         frames = (int)track_.sizes.size();
         fps = track_.fps() > 0 ? track_.fps() : 29.97;
+        rotation = ReadRotation(p);
         file_ = CreateFileW(p.wstring().c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file_ == INVALID_HANDLE_VALUE) { err = "cannot open file"; return false; }
 

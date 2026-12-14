@@ -349,6 +349,7 @@ inline bool ReadDngClip(const dngseq_detail::Tiff& t, DngSeq& out, std::string& 
     std::string model = t.text(50708);
     if (!model.compare(0, 6, "Z CAM ")) model = model.substr(6);
     out.shot.model = model.empty() ? t.text(272) : model;
+    out.shot.orientation = (uint16_t)t.num(274, 0, 1);   // the recorder's Orientation, kept in the conversion
     out.shot.iso = (uint32_t)t.num(34855);
     out.shot.lens = t.text(42036);
     out.shot.focal_mm = t.num(37386);
