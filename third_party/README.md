@@ -7,6 +7,7 @@
 | `mpv/include/` | [mpv](https://github.com/mpv-player/mpv) client API headers | ISC |
 | ReaLTaiizor 3.8.2.1 | [Taiizor/ReaLTaiizor](https://github.com/Taiizor/ReaLTaiizor), downloaded from NuGet by `build.bat` and embedded in the exe | MIT, see `ReaLTaiizor-LICENSE.txt` |
 | `cineform-sdk/` | [gopro/cineform-sdk](https://github.com/gopro/cineform-sdk) @ 11574d0, the decoder's folders: `Codec`, `Common`, `ConvertLib`, `DecoderSDK` | Apache 2.0 or MIT; used here under MIT, see `cineform-sdk/LICENSE-MIT` |
+| `engine/ticoraw.hpp` (the codestream decoder) | [lukaj99/ticoraw](https://github.com/lukaj99/ticoraw) @ 2cb2ba3, ported from Rust to C++ | MIT or Apache 2.0; used here under MIT, see `ticoraw-LICENSE-MIT.txt` |
 
 Both headers match the versions zraw-parser 0.11.0-alpha uses. `tiny_dng_writer.h` has one addition,
 `DNGImage::SetCustomField`, which writes any tag; zrawdng uses it for the CinemaDNG timecode, frame

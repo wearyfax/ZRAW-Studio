@@ -253,7 +253,7 @@ static partial class L
 
         // Explorer add-on (thumbnail engine) installer
         { "ERROR: another handler ({0}) is already registered at HKCU\\{1}. ZRAW Studio does not replace it, so the thumbnail engine was not installed.", "ОШИБКА: другой обработчик ({0}) уже зарегистрирован в HKCU\\{1}. ZRAW Studio его не заменяет, поэтому миниатюры не включены." },
-        { "Installed: Explorer shows ZRAW, CineForm RAW and CinemaDNG with a thumbnail (ProRes clips use their proxy), and ZRAW clips with their own icon ({0})", "Включено: Проводник показывает ZRAW, CineForm RAW и CinemaDNG с миниатюрой (клипы ProRes берут её из прокси), а клипы ZRAW ещё и со своим значком ({0})" },
+        { "Installed: Explorer shows ZRAW, CineForm RAW, CinemaDNG, R3D NE and REDCODE with a thumbnail (ProRes clips use their proxy), and ZRAW clips with their own icon ({0})", "Включено: Проводник показывает ZRAW, CineForm RAW, CinemaDNG, R3D NE и REDCODE с миниатюрой (клипы ProRes берут её из прокси), а клипы ZRAW ещё и со своим значком ({0})" },
         { "If a window still shows old icons, press F5 in it or restart Explorer.", "Если в окне всё ещё старые значки, нажмите в нём F5 или перезапустите Проводник." },
         { "Removed: .MOV files show their normal icon, thumbnail and preview again.", "Отключено: файлы .MOV снова показываются с обычным значком, миниатюрой и просмотром." },
         { "Updated the thumbnail engine to this version.", "Миниатюры обновлены до этой версии." },

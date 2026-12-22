@@ -4,6 +4,8 @@
 //  - Thumbnail handler: ZRAW and CineForm RAW clips get a thumbnail decoded from the raw frame ~10%
 //    into the clip; every other .MOV is handed to Windows' own Media Foundation thumbnailer, so H.265
 //    is unchanged.
+//    .R3D: Nikon N-RAW / R3D NE and DCT REDCODE (Z CAM, KOMODO) frames are decoded here; RED's older
+//    formats go to RED's own thumbnail handler when REDCINE-X PRO is installed.
 //  - Preview handler (Explorer's Preview pane): the same frame at 1920x1080 with a caption; other
 //    .MOV files show Windows' thumbnail frame, since nothing else previews .MOV here.
 // Runs inside Explorer / the thumbnail host, so it never throws and fails toward "normal behavior".
@@ -27,6 +29,8 @@
 #include "../engine/cineform.hpp"     // CineForm RAW: the GoPro SDK's decoder
 #include "../engine/camera_color.hpp" // matrices for cameras other than the E2
 #include "../engine/dngseq.hpp"       // CinemaDNG frames from the in-camera recorder
+#include "../engine/ticoraw.hpp"      // Nikon N-RAW and R3D NE
+#include "../engine/redcode.hpp"      // DCT REDCODE .R3D
 #pragma comment(lib, "shlwapi.lib")
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "propsys.lib")
@@ -39,6 +43,8 @@
 static const CLSID CLSID_ZrawIcon  = { 0xcdb31174, 0x80bf, 0x4a2f, { 0x9b, 0xcb, 0xba, 0x05, 0xb0, 0xf2, 0x26, 0x83 } }; // {CDB31174-80BF-4A2F-9BCB-BA05B0F22683}
 static const CLSID CLSID_ZrawThumb = { 0xd2b1645e, 0xfe53, 0x419c, { 0xa5, 0x7a, 0xcb, 0x81, 0x33, 0x6f, 0x8a, 0x26 } }; // {D2B1645E-FE53-419C-A57A-CB81336F8A26}
 static const CLSID CLSID_ZrawPreview = { 0x0c3c2943, 0x9325, 0x417b, { 0xbb, 0x2a, 0xc8, 0x50, 0x0e, 0x5e, 0x0d, 0xa3 } }; // {0C3C2943-9325-417B-BB2A-C8500E5E0DA3}
+// RED's thumbnail handler (REDCINE-X PRO), whose place on .r3d ours takes. Also in app/IconHandler.cs
+static const CLSID CLSID_RedThumb = { 0x64fa2597, 0x5059, 0x4be8, { 0xbd, 0x4a, 0x3d, 0x58, 0x3e, 0x44, 0xc6, 0x29 } }; // {64FA2597-5059-4BE8-BD4A-3D583E44C629}
 static HMODULE g_mod;
 static LONG g_objects;
 
@@ -122,7 +128,7 @@ static bool ReadMoov(Source& src, std::vector<BYTE>& moov)
 }
 
 struct Box { const BYTE* p = nullptr; size_t n = 0; };   // atom payload
-struct Track { bool zraw = false, cfhd = false, prores = false; int rotation = 0; Box stsz, stco, co64, stsc; };   // rotation: TkhdRotation
+struct Track { bool zraw = false, cfhd = false, prores = false, nraw = false; int rotation = 0; Box stsz, stco, co64, stsc; };   // rotation: TkhdRotation
 
 // moov > trak > mdia > minf > stbl > (stsd, stsz, stco/co64, stsc). A real file nests four deep; the depth limit
 // keeps a crafted file of nested boxes from overflowing the stack inside explorer.exe, which no catch can stop.
@@ -146,6 +152,7 @@ static void Walk(const BYTE* b, size_t p, size_t end, std::vector<Track>& tracks
             if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "zraw", 4)) tr.zraw = true;
             else if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "CFHD", 4)) tr.cfhd = true;
             else if (!memcmp(t, "stsd", 4) && box.n >= 16 && !memcmp(box.p + 12, "ap", 2)) tr.prores = true;   // apch apcn apcs apco ap4h ap4x
+            else if (!memcmp(t, "stsd", 4) && box.n >= 16 && (!memcmp(box.p + 12, "NR3D", 4) || !memcmp(box.p + 12, "NRAW", 4))) tr.nraw = true;
             else if (!memcmp(t, "tkhd", 4)) tr.rotation = TkhdRotation(box.p, box.n);   // a vertical clip's display matrix
             else if (!memcmp(t, "stsz", 4)) tr.stsz = box;
             else if (!memcmp(t, "stco", 4)) tr.stco = box;
@@ -378,6 +385,36 @@ static HBITMAP RenderCineform(Source& src, const Track& t, UINT cx, FrameInfo* i
     return RenderCfa(f, cfa.data(), cx);
 }
 
+// Nikon N-RAW / R3D NE: the sample 10% in
+static HBITMAP RenderNikon(Source& src, const Track& t, UINT cx)
+{
+    UINT32 count = SampleCount(t), size = 0;
+    UINT64 off = 0;
+    if (!count || !FindSample(t, count / 10, off, size) || size > (256u << 20)) return NULL;
+    std::vector<uint8_t> data((size_t)size + 16, 0);   // the decoder reads 8 bytes past the end
+    if (!src.Read(off, data.data(), size)) return NULL;
+    ZrawFrame f;
+    std::vector<uint16_t> cfa;
+    std::string err;
+    if (!DecodeNikonFrame(data.data(), size, f, cfa, err)) { Log(L"N-RAW decode failed: %S", err.c_str()); return NULL; }
+    return RenderCfa(f, cfa.data(), cx);
+}
+
+// DCT REDCODE (Z CAM, KOMODO): the first frame 10% into the file. Null for RED's wavelet formats.
+static HBITMAP RenderRed(Source& src, UINT cx)
+{
+    UINT64 off = 0;
+    UINT32 size = 0;
+    if (!FindRedFrame([&](uint64_t at, void* buf, DWORD n) { return src.Read(at, buf, n); }, src.size, src.size / 10, off, size) || size > (256u << 20)) return NULL;
+    std::vector<uint8_t> data((size_t)size + 16, 0);   // the decoder reads 8 bytes past the end
+    if (!src.Read(off, data.data(), size)) return NULL;
+    ZrawFrame f;
+    std::vector<uint16_t> cfa;
+    std::string err;
+    if (!DecodeRedFrame(data.data(), size, f, cfa, err)) { Log(L"REDCODE decode failed: %S", err.c_str()); return NULL; }
+    return RenderCfa(f, cfa.data(), cx);
+}
+
 // HEVC ZRAW (later firmware): the frame 10% in, decoded by Windows' HEVC decoder, at most 1920 wide
 static HBITMAP RenderHevc(Source& src, UINT cx, FrameInfo* info = nullptr)
 {
@@ -560,6 +597,30 @@ static HRESULT DelegateDng(IStream* s, UINT cx, HBITMAP* out, WTS_ALPHATYPE* alp
     return E_FAIL;
 }
 
+// An .R3D we don't decode goes to RED's own thumbnail handler, as if ZRAW Studio weren't installed. Fails without REDCINE-X PRO.
+static HRESULT DelegateRed(IStream* s, UINT cx, HBITMAP* out, WTS_ALPHATYPE* alpha)
+{
+    IThumbnailProvider* tp = NULL;
+    HRESULT hr = CoCreateInstance(CLSID_RedThumb, NULL, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&tp));
+    if (FAILED(hr)) return hr;
+    IInitializeWithStream* iws = NULL; IInitializeWithFile* iwf = NULL;
+    LARGE_INTEGER zero = {};
+    s->Seek(zero, STREAM_SEEK_SET, NULL);
+    if (SUCCEEDED(tp->QueryInterface(IID_PPV_ARGS(&iws)))) hr = iws->Initialize(s, STGM_READ);
+    else if (SUCCEEDED(hr = tp->QueryInterface(IID_PPV_ARGS(&iwf))))
+    {
+        std::wstring path = StreamPath(s);
+        if (path.compare(0, 8, L"\\\\?\\UNC\\") == 0) path = L"\\\\" + path.substr(8);
+        else if (path.compare(0, 4, L"\\\\?\\") == 0) path = path.substr(4);
+        hr = path.empty() ? E_FAIL : iwf->Initialize(path.c_str(), STGM_READ);
+    }
+    if (SUCCEEDED(hr)) hr = tp->GetThumbnail(cx, out, alpha);
+    if (iwf) iwf->Release();
+    if (iws) iws->Release();
+    tp->Release();
+    return hr;
+}
+
 // ---------------------------------------------------------------- COM classes
 
 static bool IsZraw(const wchar_t* path)
@@ -667,8 +728,16 @@ public:
         {
             DWORD t0 = GetTickCount();
             StreamSource src(stream);
-            BYTE magic[4] = {};
-            if (src.Read(0, magic, 4) && (!memcmp(magic, "II*", 4) || !memcmp(magic, "MM\0*", 4)))   // a TIFF: .dng
+            BYTE magic[8] = {};
+            src.Read(0, magic, 8);
+            if (!memcmp(magic + 4, "RED", 3))   // RED1, RED2: .R3D
+            {
+                *out = RenderRed(src, cx);
+                HRESULT hr = *out ? S_OK : DelegateRed(stream, cx, out, alpha);
+                Log(L"GetThumbnail R3D cx=%u -> hr=0x%x in %lu ms", cx, hr, GetTickCount() - t0);
+                return hr;
+            }
+            if (!memcmp(magic, "II*", 4) || !memcmp(magic, "MM\0*", 4))   // a TIFF: .dng
             {
                 *out = RenderDng(src, cx);
                 HRESULT hr = *out ? S_OK : DelegateDng(stream, cx, out, alpha);
@@ -692,6 +761,12 @@ public:
                 {
                     *out = Rotate(*out, t.rotation);
                     Log(L"GetThumbnail CineForm RAW cx=%u -> ok in %lu ms", cx, GetTickCount() - t0);
+                    return S_OK;
+                }
+                else if (t.nraw && (*out = RenderNikon(src, t, cx)) != NULL)
+                {
+                    *out = Rotate(*out, t.rotation);
+                    Log(L"GetThumbnail N-RAW cx=%u -> ok in %lu ms", cx, GetTickCount() - t0);
                     return S_OK;
                 }
             HRESULT hr = DelegateOrProxy(stream, cx, out, ZcamProres(moov, tracks));
