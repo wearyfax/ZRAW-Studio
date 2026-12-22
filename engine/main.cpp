@@ -594,9 +594,8 @@ static bool convert_clip(const fs::path& clip, const Options& o)
     const ClipShot shot = z.dng ? z.dng->shot : ReadClipShot(clip, z.timescale, z.frame_duration);   // lens, f-number, ISO, shutter, for every DNG
     if (tc.ok && !o.progress && !o.exact)
     {
-        uint8_t b[8];
-        TimecodeBytes(tc, 0, b);
-        fprintf(stderr, "timecode %02x:%02x:%02x:%02x%s, reel %s\n", b[3], b[2], b[1], b[0] & 0x3F, tc.drop ? " drop-frame" : "", tc.reel.empty() ? "none" : tc.reel.c_str());
+        const TimecodeParts p = SplitTimecode(tc, 0);
+        fprintf(stderr, "timecode %02u:%02u:%02u:%02u%s, reel %s\n", p.hh, p.mm, p.ss, p.ff, tc.drop ? " drop-frame" : "", tc.reel.empty() ? "none" : tc.reel.c_str());
     }
     // The camera's bad pixel list, for every DNG as a FixBadPixelsList opcode (movparse.hpp): ZRAW keeps it in
     // frame 0's 'dpc ' block, CineForm RAW in the first sample's BADP. Not at half or quarter size, where

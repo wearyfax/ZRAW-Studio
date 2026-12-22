@@ -291,10 +291,9 @@ inline ClipTimecode ReadTimecode(const std::filesystem::path& path)
     return tc;
 }
 
-// Video frame `frame` of a clip as an 8-byte SMPTE 12M timecode, the layout of the DNG TimeCodes tag:
-// frames, seconds, minutes, hours in BCD (drop-frame flag in bit 6 of the frames byte), then 4 bytes
-// of user bits, left zero.
-inline void TimecodeBytes(const ClipTimecode& tc, uint32_t frame, uint8_t out[8])
+// Video frame `frame` of a clip as hh:mm:ss:ff
+struct TimecodeParts { uint32_t hh, mm, ss, ff; };
+inline TimecodeParts SplitTimecode(const ClipTimecode& tc, uint32_t frame)
 {
     const uint64_t base = tc.base;
     uint64_t n = (uint64_t)tc.start + frame;
@@ -303,10 +302,25 @@ inline void TimecodeBytes(const ClipTimecode& tc, uint32_t frame, uint8_t out[8]
         const uint64_t d = base / 15, per10 = base * 600 - 9 * d, per1 = base * 60 - d, tens = n / per10, rem = n % per10;
         n += 9 * d * tens + (rem > d ? d * ((rem - d) / per1) : 0);
     }
-    const uint32_t ff = (uint32_t)(n % base), ss = (uint32_t)(n / base % 60), mm = (uint32_t)(n / (base * 60) % 60), hh = (uint32_t)(n / (base * 3600) % 24);
+    return {(uint32_t)(n / (base * 3600) % 24), (uint32_t)(n / (base * 60) % 60), (uint32_t)(n / base % 60), (uint32_t)(n % base)};
+}
+
+// SMPTE 12M has room for 30 frame numbers a second, so above 30 fps a number stands for this many frames
+inline uint32_t TimecodeStep(uint32_t base) { return (base + 29) / 30; }
+
+// Video frame `frame` of a clip as an 8-byte SMPTE 12M timecode, the layout of the DNG TimeCodes tag:
+// frames, seconds, minutes, hours in BCD (drop-frame flag in bit 6 of the frames byte), then 4 bytes
+// of user bits, left zero. Above 30 fps the frame number counts pairs, and bit 7 marks a pair's second frame:
+// of the hours at 50 fps, else of the seconds. DaVinci Resolve 21 doubles the number it reads there.
+// Above 60 fps the number counts groups of 4 and nothing says which of the 4 a frame is.
+inline void TimecodeBytes(const ClipTimecode& tc, uint32_t frame, uint8_t out[8])
+{
+    const TimecodeParts p = SplitTimecode(tc, frame);
+    const uint32_t step = TimecodeStep(tc.base);
     auto bcd = [](uint32_t v) { return (uint8_t)((v / 10) << 4 | (v % 10)); };
-    out[0] = (uint8_t)(bcd(ff) | (tc.drop ? 0x40 : 0));
-    out[1] = bcd(ss); out[2] = bcd(mm); out[3] = bcd(hh);
+    out[0] = (uint8_t)(bcd(p.ff / step) | (tc.drop ? 0x40 : 0));
+    out[1] = bcd(p.ss); out[2] = bcd(p.mm); out[3] = bcd(p.hh);
+    if (step == 2 && p.ff % 2) out[tc.base == 50 ? 3 : 1] |= 0x80;
     out[4] = out[5] = out[6] = out[7] = 0;
 }
 

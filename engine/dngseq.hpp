@@ -251,14 +251,38 @@ namespace dngseq_detail
         return true;
     }
 
-    // ff:ss:mm:hh BCD (DNG TimeCodes) as a frame count at `base` frames per second
+    // DNG TimeCodes as a frame count at `base` frames per second: TimecodeBytes (movparse.hpp) read back
     inline uint32_t TimecodeFrames(const uint8_t tc[4], uint32_t base, bool drop)
     {
         auto bcd = [](uint8_t v) { return (uint32_t)(v >> 4 & 0xF) * 10 + (v & 0xF); };
-        const uint32_t ff = bcd(tc[0] & 0x3F), ss = bcd(tc[1] & 0x7F), mm = bcd(tc[2] & 0x7F), hh = bcd(tc[3] & 0x3F);
+        const uint32_t step = TimecodeStep(base), second = step == 2 ? tc[base == 50 ? 3 : 1] >> 7 : 0;
+        const uint32_t ff = bcd(tc[0] & 0x3F) * step + second, ss = bcd(tc[1] & 0x7F), mm = bcd(tc[2] & 0x7F), hh = bcd(tc[3] & 0x3F);
         uint32_t n = ((hh * 60 + mm) * 60 + ss) * base + ff;
         if (drop && base % 30 == 0) { const uint32_t minutes = hh * 60 + mm; n -= base / 15 * (minutes - minutes / 10); }
         return n;
+    }
+
+    // The same for the recorder's clips above 30 fps from before 2026-12-22: the whole byte is the plain frame number
+    // (41 as 0x41), never drop-frame
+    inline uint32_t PlainTimecodeFrames(const uint8_t tc[4], uint32_t base)
+    {
+        const uint8_t whole_second[4] = {0, tc[1], tc[2], tc[3]};
+        return TimecodeFrames(whole_second, base, false) + (tc[0] >> 4) * 10 + (tc[0] & 0xF);
+    }
+
+    // Whether a clip has that older form, from two of its frames `apart` numbers apart: the tag says nothing about its
+    // form, but only one of the two readings moves on by as many frames as the clip did. With one frame
+    // (apart 0) there is only the number itself: too high for the new form, or it is taken as new.
+    inline bool IsPlainTimecode(const uint8_t a[4], const uint8_t b[4], uint32_t apart, uint32_t base)
+    {
+        const uint32_t step = TimecodeStep(base), day = 86400 * base;
+        if (step < 2) return false;
+        if (((a[0] >> 4) * 10u + (a[0] & 0xF)) * step >= base) return true;
+        if (!apart) return false;
+        const uint32_t plain = (PlainTimecodeFrames(b, base) + day - PlainTimecodeFrames(a, base)) % day;
+        const uint32_t grouped = (TimecodeFrames(b, base, false) + day - TimecodeFrames(a, base, false)) % day;
+        const uint32_t slack = step == 2 ? 0 : step - 1;   // groups of 4 don't say which frame of the 4
+        return plain == apart && (grouped + slack < apart || grouped > apart + slack);
     }
 
     inline bool ReadWhole(const std::filesystem::path& p, std::vector<uint8_t>& data, size_t max = SIZE_MAX)
@@ -319,10 +343,27 @@ inline bool OpenDngSequence(const std::filesystem::path& dir, DngSeq& out, std::
     std::vector<uint8_t> data;
     Tiff t;
     if (!ReadWhole(out.files[0], data) || !t.parse(data.data(), data.size() - 16)) { err = "cannot read " + out.files[0].filename().string(); return false; }
-    return ReadDngClip(t, out, err);
+    if (!ReadDngClip(t, out, err)) return false;
+    const uint32_t step = TimecodeStep(out.tc.base);
+    if (out.tc.ok && step > 1)   // the older form of the timecode?
+    {
+        const size_t k = std::min<size_t>(step, frames.size() - 1);
+        std::vector<uint8_t> later;
+        Tiff u;
+        const Tag *a = t.get(51043), *b = nullptr;
+        if (k && ReadWhole(out.files[k], later) && u.parse(later.data(), later.size() - 16)) b = u.get(51043);
+        const bool two = b && b->count >= 4;
+        if (IsPlainTimecode(a->p, two ? b->p : a->p, two ? (uint32_t)(frames[k].first - frames[0].first) : 0, out.tc.base))
+        {
+            out.tc.drop = false;
+            out.tc.start = PlainTimecodeFrames(a->p, out.tc.base);
+        }
+    }
+    return true;
 }
 
-// The clip-level values of a recorder DNG's IFD (one frame is enough). False when it isn't the recorder's.
+// The clip-level values of a recorder DNG's IFD (one frame is enough, but for the timecode of an older clip above
+// 30 fps: OpenDngSequence). False when it isn't the recorder's.
 inline bool ReadDngClip(const dngseq_detail::Tiff& t, DngSeq& out, std::string& err)
 {
     using namespace dngseq_detail;
